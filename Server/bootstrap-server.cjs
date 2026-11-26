@@ -4,6 +4,7 @@ const path = require('node:path');
 const { createGameApi } = require('./game-api.cjs');
 const { createMicrosoftStore } = require('./microsoft-store.cjs');
 const { createAmazonStore } = require('./amazon-store.cjs');
+const { createGooglePlayStore } = require('./google-play-store.cjs');
 
 function createBootstrapServer({
   databasePath = path.join(__dirname, 'data', 'game.sqlite'),
@@ -11,6 +12,7 @@ function createBootstrapServer({
     __dirname, '..', 'Assets', 'Resources', 'UwpMonetization.json'), 'utf8')),
   store = createMicrosoftStore(),
   amazonStore = createAmazonStore(),
+  googleStore = createGooglePlayStore(),
   callbackSecret = process.env.VUNGLE_CALLBACK_SECRET,
 } = {}) {
   const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'bootstrap-config.json'), 'utf8'));
@@ -50,7 +52,7 @@ function createBootstrapServer({
     tabledata: JSON.stringify(config.tabledata),
   })));
 
-  const api = createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, callbackSecret });
+  const api = createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, googleStore, callbackSecret });
   const server = http.createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
     let status = 200;

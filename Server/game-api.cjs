@@ -99,7 +99,7 @@ function integer(fields, key, min, max) {
   return number;
 }
 
-function createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, callbackSecret }) {
+function createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, googleStore, callbackSecret }) {
   const common = tables.get('CommonTable')[0];
   const characters = tables.get('CharacterTable');
   const modes = tables.get('BattleModeTable');
@@ -1323,7 +1323,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   }
 
   const monetization = createMonetization({
-    db, config: monetizationConfig, store, amazonStore, callbackSecret, tables, transaction,
+    db, config: monetizationConfig, store, amazonStore, googleStore, callbackSecret, tables, transaction,
     required, integer, ApiError, utcTime, parseUtcTime,
   });
 
@@ -1357,6 +1357,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       case 'store_begin':
       case 'store_redeem':
       case 'amazon_purchase':
+      case 'google_play_prepare':
+      case 'google_play_purchase':
       case 'ad_prepare':
       case 'ad_claim':
         return monetization.handle(fields, account, now);

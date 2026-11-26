@@ -2,7 +2,7 @@ const crypto = require('node:crypto');
 const { StoreServiceError } = require('./microsoft-store.cjs');
 
 function createMonetization({
-  db, config, store, amazonStore, callbackSecret, tables, transaction, required, integer, ApiError, utcTime, parseUtcTime,
+  db, config, store, amazonStore, googleStore, callbackSecret, tables, transaction, required, integer, ApiError, utcTime, parseUtcTime,
 }) {
   if (!Array.isArray(config.products) || typeof config.privacyConfigured !== 'boolean'
     || !Number.isSafeInteger(tables.get('CommonTable')[0].AdChestTimeCut)
@@ -34,6 +34,12 @@ function createMonetization({
     throw new Error('Use separate Vungle placements for chest time reduction and battle rewards.');
   }
   db.exec(`
+    CREATE TABLE IF NOT EXISTS google_play_receipts (
+      token_hash TEXT PRIMARY KEY,
+      gsn INTEGER NOT NULL REFERENCES accounts(gsn),
+      shop_id INTEGER NOT NULL,
+      granted_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS amazon_receipts (
       receipt_id TEXT PRIMARY KEY,
       gsn INTEGER NOT NULL REFERENCES accounts(gsn),
@@ -165,6 +171,51 @@ function createMonetization({
         }
       }
       return { ...storeInfo(row), remain_value: loadState(account.gsn).user_info.jewel };
+    }
+    if (pg === 'google_play_prepare' || pg === 'google_play_purchase') {
+      if (!googleStore?.configured) throw new ApiError(4003, 'Google Play verification is not configured.');
+      const sku = required(fields, 'sku');
+      const row = tables.get('ShopTable').find((p) => p.ShopProductID === sku && p.Category === 4
+        && p.ItemType === 6 && p.StoreType === 1 && p.IsActive === 1 && Number.isSafeInteger(p.ItemCount) && p.ItemCount > 0);
+      if (!row) throw new ApiError(4003, 'Google Play jewel pack is not available.');
+      const accountId = crypto.createHash('sha256').update(`google-play:${account.member_id}`).digest('hex');
+      if (pg === 'google_play_prepare') return { account_id: accountId };
+      const token = required(fields, 'purchase_token', 4096);
+      const hash = crypto.createHash('sha256').update(token).digest('hex');
+      const existing = () => db.prepare('SELECT gsn, shop_id FROM google_play_receipts WHERE token_hash = ?').get(hash);
+      const response = () => ({ product_id: sku, remain_value: loadState(account.gsn).user_info.jewel });
+      const previous = (record) => {
+        if (record.gsn !== account.gsn || record.shop_id !== row.ProductID) throw new ApiError(4003, 'Purchase already claimed.');
+        return response();
+      };
+      const record = existing();
+      if (record) return previous(record);
+      let purchase;
+      try {
+        purchase = await googleStore.verify(token);
+      } catch {
+        throw new ApiError(4003, 'Could not verify Google Play purchase. No jewels were granted.');
+      }
+      const items = purchase?.productLineItem;
+      if (purchase?.purchaseStateContext?.purchaseState !== 'PURCHASED'
+        || purchase.obfuscatedExternalAccountId !== accountId || !Array.isArray(items)
+        || items.length !== 1 || items[0]?.productId !== sku
+        || items[0].productOfferDetails?.consumptionState !== 'CONSUMPTION_STATE_YET_TO_BE_CONSUMED') {
+        throw new ApiError(4003, 'No matching paid, unconsumed Google Play purchase for this account.');
+      }
+      const quantity = items[0].productOfferDetails.quantity ?? 1;
+      if (!Number.isSafeInteger(quantity) || quantity < 1 || !Number.isSafeInteger(quantity * row.ItemCount)) {
+        throw new ApiError(4003, 'Invalid Google Play purchase quantity.');
+      }
+      return transaction(() => {
+        const duplicate = existing();
+        if (duplicate) return previous(duplicate);
+        const state = loadState(account.gsn);
+        state.user_info.jewel = String(Number(state.user_info.jewel) + quantity * row.ItemCount);
+        saveState(account.gsn, state);
+        db.prepare('INSERT INTO google_play_receipts VALUES (?, ?, ?, ?)').run(hash, account.gsn, row.ProductID, now);
+        return response();
+      });
     }
     if (pg === 'amazon_purchase') {
       if (!amazonStore?.configured) {

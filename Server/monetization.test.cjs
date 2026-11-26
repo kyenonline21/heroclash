@@ -120,6 +120,31 @@ test('Amazon gem receipts are verified server-side and grant once to the authent
   }), '4003');
 });
 
+test('Google Play verifies ownership, state and SKU; concurrent delivery and recovery grant once', async (t) => {
+  let accountId;
+  const sku = 'heroes.dia1.aos';
+  const app = await start(t, { googleStore: {
+    configured: true, async verify(token) {
+      return {
+        purchaseStateContext: { purchaseState: token === 'pending' ? 'PENDING' : 'PURCHASED' },
+        obfuscatedExternalAccountId: token === 'wrong-owner' ? 'someone-else' : accountId,
+        productLineItem: [{ productId: token === 'wrong-sku' ? 'something-else' : sku,
+          productOfferDetails: { quantity: 1, consumptionState: token === 'consumed'
+            ? 'CONSUMPTION_STATE_CONSUMED' : 'CONSUMPTION_STATE_YET_TO_BE_CONSUMED' } }],
+      };
+    },
+  } });
+  accountId = success(await app.auth('google_play_prepare', { sku })).account_id;
+  assert.match(accountId, /^[a-f0-9]{64}$/);
+  const submit = (purchase_token) => app.auth('google_play_purchase', { sku, purchase_token });
+  for (const invalid of ['pending', 'wrong-owner', 'wrong-sku', 'consumed']) error(await submit(invalid), '4003');
+  for (const result of await Promise.all([submit('paid'), submit('paid')])) {
+    assert.deepEqual(success(result), { product_id: sku, remain_value: '35' });
+  }
+  assert.equal(success(await submit('paid')).remain_value, '35');
+  assert.equal(success(await submit('next')).remain_value, '65');
+});
+
 test('Amazon RVS adapter keeps its shared secret server-side and rejects invalid service responses', async () => {
   let requestedUrl;
   const store = createAmazonStore({
