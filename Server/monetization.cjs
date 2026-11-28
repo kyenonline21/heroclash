@@ -190,20 +190,13 @@ function createMonetization({
       };
       const record = existing();
       if (record) return previous(record);
-      let purchase;
+      const receipt = required(fields, 'receipt', 65536);
+      let quantity;
       try {
-        purchase = await googleStore.verify(token);
+        quantity = googleStore.verify(receipt, token, sku, accountId);
       } catch {
         throw new ApiError(4003, 'Could not verify Google Play purchase. No jewels were granted.');
       }
-      const items = purchase?.productLineItem;
-      if (purchase?.purchaseStateContext?.purchaseState !== 'PURCHASED'
-        || purchase.obfuscatedExternalAccountId !== accountId || !Array.isArray(items)
-        || items.length !== 1 || items[0]?.productId !== sku
-        || items[0].productOfferDetails?.consumptionState !== 'CONSUMPTION_STATE_YET_TO_BE_CONSUMED') {
-        throw new ApiError(4003, 'No matching paid, unconsumed Google Play purchase for this account.');
-      }
-      const quantity = items[0].productOfferDetails.quantity ?? 1;
       if (!Number.isSafeInteger(quantity) || quantity < 1 || !Number.isSafeInteger(quantity * row.ItemCount)) {
         throw new ApiError(4003, 'Invalid Google Play purchase quantity.');
       }

@@ -8,6 +8,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { createBootstrapServer } = require('./bootstrap-server.cjs');
 const { createMicrosoftStore, StoreServiceError } = require('./microsoft-store.cjs');
 const { createAmazonStore } = require('./amazon-store.cjs');
+const { createGooglePlayStore } = require('./google-play-store.cjs');
 
 const sourceConfig = JSON.parse(fs.readFileSync(path.join(
   __dirname, '..', 'Assets', 'Resources', 'UwpMonetization.json'), 'utf8'));
@@ -52,7 +53,7 @@ async function start(t, options = {}) {
   const auth = (pg, fields = {}) => post({ pg, gsn: login.gsn, sessionid: login.sessionid, ...fields });
   success(await auth('user_nickupdate', { nickname: 'StoreTester' }));
   return {
-    server, auth, login, post,
+    server, auth, login, post, guestId,
     async callback(intent, overrides = {}, key = secret) {
       const query = new URLSearchParams({
         user: intent.ad_intent, txid: crypto.randomUUID(), placement: intent.placement, key, ...overrides,
@@ -121,23 +122,27 @@ test('Amazon gem receipts are verified server-side and grant once to the authent
 });
 
 test('Google Play verifies ownership, state and SKU; concurrent delivery and recovery grant once', async (t) => {
-  let accountId;
   const sku = 'heroes.dia1.aos';
-  const app = await start(t, { googleStore: {
-    configured: true, async verify(token) {
-      return {
-        purchaseStateContext: { purchaseState: token === 'pending' ? 'PENDING' : 'PURCHASED' },
-        obfuscatedExternalAccountId: token === 'wrong-owner' ? 'someone-else' : accountId,
-        productLineItem: [{ productId: token === 'wrong-sku' ? 'something-else' : sku,
-          productOfferDetails: { quantity: 1, consumptionState: token === 'consumed'
-            ? 'CONSUMPTION_STATE_CONSUMED' : 'CONSUMPTION_STATE_YET_TO_BE_CONSUMED' } }],
-      };
-    },
-  } });
-  accountId = success(await app.auth('google_play_prepare', { sku })).account_id;
-  assert.match(accountId, /^[a-f0-9]{64}$/);
-  const submit = (purchase_token) => app.auth('google_play_purchase', { sku, purchase_token });
-  for (const invalid of ['pending', 'wrong-owner', 'wrong-sku', 'consumed']) error(await submit(invalid), '4003');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const packageName = 'com.test.game';
+  const app = await start(t, { googleStore: createGooglePlayStore({ env: {
+    GOOGLE_PLAY_PACKAGE_NAME: packageName,
+    GOOGLE_PLAY_LICENSE_KEY: publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+  } }) });
+  const accountId = crypto.createHash('sha256').update(`google-play:${app.guestId}`).digest('hex');
+  const submit = (purchase_token, overrides = {}, tamper = false) => {
+    const json = JSON.stringify({ packageName, productId: sku, purchaseToken: purchase_token,
+      obfuscatedAccountId: accountId, purchaseState: 0, ...overrides });
+    const signature = crypto.sign('RSA-SHA1', Buffer.from(json), privateKey).toString('base64');
+    const Payload = JSON.stringify({ json: tamper ? `${json} ` : json, signature });
+    return app.auth('google_play_purchase', { sku, purchase_token, receipt: JSON.stringify({ Store: 'GooglePlay', Payload }) });
+  };
+  error(await app.auth('google_play_purchase', { sku, purchase_token: 'missing' }), '4000');
+  for (const overrides of [{ purchaseState: 4 }, { obfuscatedAccountId: 'other' }, { productId: 'other' },
+    { purchaseToken: 'other' }, { packageName: 'other' }, { quantity: -1 }]) {
+    error(await submit('paid', overrides), '4003');
+  }
+  error(await submit('paid', {}, true), '4003');
   for (const result of await Promise.all([submit('paid'), submit('paid')])) {
     assert.deepEqual(success(result), { product_id: sku, remain_value: '35' });
   }
