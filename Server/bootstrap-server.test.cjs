@@ -2,7 +2,31 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
-const { createBootstrapServer } = require('./bootstrap-server.cjs');
+const { createBootstrapServer, developmentOptions } = require('./bootstrap-server.cjs');
+
+test('HTTPS staging advertises Caddy endpoints only under Development isolation', async t => {
+  assert.throws(() => createBootstrapServer({ stagingHttps: true, databasePath: ':memory:' }), /Development isolation/);
+  const options = developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: 'true', BATTLE_ROYALE_PREVIEW: 'true',
+  });
+  for (const stagingHttps of [true, false]) {
+    const server = createBootstrapServer({ ...options, stagingHttps, databasePath: ':memory:' });
+    t.after(() => server.io.close());
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const config = await (await fetch(`${url}/mph_config.json`)).json();
+    assert.deepEqual(config.multiplayer_modes, [1, 2, 3]);
+    assert.equal(config.environment, stagingHttps ? 'staging' : 'development');
+    assert.equal(config.api, stagingHttps ? 'https://staging.heroclasharena.info/mph' : 'http://127.0.0.1:3100/mph');
+    assert.equal(config.host, stagingHttps ? 'staging.heroclasharena.info' : '127.0.0.1');
+    assert.equal(config.port, stagingHttps ? '443' : '3100');
+    assert.equal(config.socket_url, stagingHttps ? 'wss://staging.heroclasharena.info/socket.io/?EIO=4&transport=websocket' : undefined);
+    assert.equal((await fetch(`${url}/vungle/reward`)).status, 404);
+  }
+});
 
 test('minimum release version gates login numerically without affecting Dev or legacy rollout', async t => {
   const previous = process.env.MIN_APP_VERSION;

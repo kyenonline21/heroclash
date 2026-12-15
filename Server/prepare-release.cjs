@@ -86,6 +86,9 @@ async function saveRelease(root) {
 }
 
 async function stage() {
+  const https = process.env.STAGING_HTTPS ?? 'false';
+  if (!['true', 'false'].includes(https)) throw new Error('STAGING_HTTPS must be true or false.');
+  const stagingHttps = https === 'true';
   if (process.getuid() === 0) throw new Error('Run staging as a non-root account in a separate extracted release directory.');
   if (!fs.existsSync(path.join(__dirname, '.staging-bundle')) || fs.existsSync(path.join(__dirname, 'data/game.sqlite'))) {
     throw new Error('Run stage only from the standalone staging bundle, never from the deployed project.');
@@ -94,9 +97,10 @@ async function stage() {
   fs.mkdirSync(data, { recursive: true });
   if (fs.realpathSync(data) !== data || fs.statSync(data).uid !== process.getuid()) throw new Error('Expected a private staging data directory.');
   const { createBootstrapServer, developmentOptions } = require('./bootstrap-server.cjs');
-  const server = createBootstrapServer(developmentOptions({
+  const options = developmentOptions({
     MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: 'true', BATTLE_ROYALE_PREVIEW: 'true',
-  }));
+  });
+  const server = createBootstrapServer({ ...options, stagingHttps });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(3100, '127.0.0.1', resolve);
@@ -105,7 +109,8 @@ async function stage() {
     const url = 'http://127.0.0.1:3100/mph_config.json';
     const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
     const config = await response.json();
-    if (!response.ok || config.environment !== 'development' || config.api !== 'http://127.0.0.1:3100/mph'
+    const expectedApi = stagingHttps ? 'https://staging.heroclasharena.info/mph' : 'http://127.0.0.1:3100/mph';
+    if (!response.ok || config.environment !== (stagingHttps ? 'staging' : 'development') || config.api !== expectedApi
       || config.multiplayer_modes.join(',') !== '1,2,3' || !server.io) throw new Error('Unexpected staging config.');
     console.log(`STAGING READY: ${url}\nDatabase: ${data}/game-dev.sqlite\nPress Ctrl+C to stop.`);
   } catch (error) {

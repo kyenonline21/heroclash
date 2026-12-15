@@ -1193,6 +1193,15 @@ Ctrl+C. For a Mac Dev client stop the Mac Dev server first, then forward
 127.0.0.1:3100 via SSH to 127.0.0.1:3100 on the VPS. Do not open that port
 publicly. No production service restart or MIN_APP_VERSION change is needed.
 
+For IP-restricted VPS staging only, set STAGING_HTTPS=true in the
+heropocket-stage systemd service and restart that service. The stage command
+still binds 127.0.0.1:3100. Caddy must terminate TLS and proxy both HTTP and
+WebSocket upgrades for staging.heroclasharena.info to that loopback address.
+The bootstrap now advertises environment=staging, HTTPS /mph and socket_url
+using WSS on port 443. Local-only Unity clients reject this profile. Unset
+STAGING_HTTPS and restart staging to return to the SSH tunnel profile.
+Neither --dev nor production reads this setting.
+
 ANDROID RELEASE 1.1.12 (version code 12) AND MANDATORY UPDATE
 1. Back up the production SQLite database with a consistent SQLite backup,
    verify the restore on a separate host and keep the prior service build.

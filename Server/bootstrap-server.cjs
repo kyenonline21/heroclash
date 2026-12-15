@@ -41,6 +41,7 @@ function developmentOptions(env = process.env) {
 
 function createBootstrapServer({
   development = false,
+  stagingHttps = false,
   multiplayerEnabled = false,
   defensePreview = false,
   royalePreview = false,
@@ -53,6 +54,7 @@ function createBootstrapServer({
   googleStore = development ? null : createGooglePlayStore(),
   callbackSecret = development ? null : process.env.VUNGLE_CALLBACK_SECRET,
 } = {}) {
+  if (stagingHttps && !development) throw new Error('HTTPS staging requires Development isolation.');
   const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'bootstrap-config.json'), 'utf8'));
   const minAppVersion = development ? undefined : process.env.MIN_APP_VERSION;
   if (minAppVersion !== undefined) config.version = minAppVersion;
@@ -64,10 +66,15 @@ function createBootstrapServer({
     if (file && (!file.isFile() || file.nlink !== 1)) {
       throw new Error('Development requires a separate SQLite file.');
     }
-    config.environment = 'development';
-    config.api = 'http://127.0.0.1:3100/mph';
-    config.host = '127.0.0.1';
-    config.port = '3100';
+    config.environment = stagingHttps ? 'staging' : 'development';
+    config.host = stagingHttps ? 'staging.heroclasharena.info' : '127.0.0.1';
+    config.port = stagingHttps ? '443' : '3100';
+    if (stagingHttps) {
+      config.api = `https://${config.host}/mph`;
+      config.socket_url = `wss://${config.host}/socket.io/?EIO=4&transport=websocket`;
+    } else {
+      config.api = 'http://127.0.0.1:3100/mph';
+    }
     config.multiplayer_enabled = multiplayerEnabled;
     config.multiplayer_modes = multiplayerEnabled && defensePreview ? [1, 2] : [1];
     config.battle_royale_preview = multiplayerEnabled && royalePreview;
