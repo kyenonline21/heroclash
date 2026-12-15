@@ -1,0 +1,10 @@
+{
+  "name": "heropocket-dev-server",
+  "private": true,
+  "dependencies": {
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
+}

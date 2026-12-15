@@ -99,7 +99,17 @@ function integer(fields, key, min, max) {
   return number;
 }
 
-function createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, googleStore, callbackSecret }) {
+function appVersionParts(value) {
+  if (typeof value !== 'string' || !/^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(value)) return null;
+  return value.split('.').map(Number);
+}
+
+function createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, googleStore, callbackSecret,
+  development, minAppVersion }) {
+  const minimum = appVersionParts(minAppVersion);
+  if (minAppVersion !== undefined && !minimum) {
+    throw new Error('MIN_APP_VERSION must have three numeric components, e.g. 1.1.12.');
+  }
   const common = tables.get('CommonTable')[0];
   const characters = tables.get('CharacterTable');
   const modes = tables.get('BattleModeTable');
@@ -1085,17 +1095,27 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     return response;
   }
 
-  function battleEntry(fields, account, state) {
+  function requireBattleTutorial(account) {
     if (!account.tutorial_completed) {
       throw new ApiError(4003, 'Complete the tutorial nickname step before entering a battle.');
     }
+  }
+
+  function battleHero(state, heroId) {
+    const hero = state.heroes.find((row) => row.char_id === String(heroId));
+    if (!hero) {
+      throw new ApiError(4004, 'Battle hero is not owned by this account.');
+    }
+    return hero;
+  }
+
+  function battleEntry(fields, account, state) {
+    requireBattleTutorial(account);
     const roomId = required(fields, 'room_id');
     const modeId = integer(fields, 'mode', 1, 3);
     const heroId = integer(fields, 'play_char_id', 1, 2147483647);
     const mapIdx = integer(fields, 'map_idx', 0, 2);
-    if (!state.heroes.some((hero) => hero.char_id === String(heroId))) {
-      throw new ApiError(4004, 'Battle hero is not owned by this account.');
-    }
+    battleHero(state, heroId);
     const settings = modes.find((row) => row.ModeID === modeId);
     const identity = { mode: modeId, hero: heroId, map: mapIdx };
     return transaction(() => {
@@ -1103,7 +1123,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
         .get(account.gsn, roomId);
       if (previous) {
         const entry = JSON.parse(previous.entry_json);
-        if (JSON.stringify(entry.identity) !== JSON.stringify(identity) || previous.result_json) {
+        if (entry.multiplayer || JSON.stringify(entry.identity) !== JSON.stringify(identity) || previous.result_json) {
           throw new ApiError(4003, 'Battle ID is already used by a different or completed battle.');
         }
         return entry.response;
@@ -1141,7 +1161,6 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     const rank = integer(fields, 'battle_rank', modeId === 3 ? 1 : 0,
       modeId === 3 ? settings.EntryMemberCount : 0);
     const mvp = required(fields, 'mvp');
-    const outcome = modeId === 3 ? rank : win;
     const statKeys = ['total_kill', 'get_potion', 'get_jam', 'turret_kill'];
     const stats = Object.fromEntries(statKeys.map((key) => [key,
       fields[key] === undefined ? 0 : integer(fields, key, 0, 100000)]));
@@ -1151,121 +1170,211 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       throw new ApiError(4000, 'Battle statistics do not match the mode or kill count.');
     }
     const identity = { modeId, heroId, mapIdx, win, rank, mvp };
+    return transaction(() => recordBattle(account, state, now, roomId, identity, stats, false));
+  }
+
+  function recordBattle(account, state, now, roomId, identity, stats, multiplayer) {
+    const { modeId, heroId, mapIdx, win, rank, mvp } = identity;
+    const settings = modes.find((row) => row.ModeID === modeId);
+    const outcome = modeId === 3 ? rank : win;
     const normalized = JSON.stringify({ ...identity, stats });
+    const battle = db.prepare('SELECT * FROM battles WHERE gsn = ? AND room_id = ?')
+      .get(account.gsn, roomId);
+    if (!battle) {
+      throw new ApiError(4003, 'Battle entry is missing. Start a new battle from the lobby.');
+    }
+    const entry = JSON.parse(battle.entry_json);
+    if (Boolean(entry.multiplayer) !== multiplayer || entry.identity.mode !== modeId
+      || entry.identity.hero !== heroId || entry.identity.map !== mapIdx) {
+      throw new ApiError(4003, 'Battle mode, hero or map does not match the registered entry.');
+    }
+    if (battle.result_json) {
+      const previous = JSON.parse(battle.result_request);
+      if (battle.result_request !== (previous.stats ? normalized : JSON.stringify(identity))) {
+        throw new ApiError(4003, 'This battle already has a different result.');
+      }
+      return JSON.parse(battle.result_json);
+    }
+    const reward = rewards.find((row) => row.IngameModeID === modeId
+      && row.IngameModeType === (modeId === 3 ? 2 : 1) && row.IngameResult === outcome);
+    if (!reward) {
+      throw new Error(`No reward table row for mode ${modeId}, outcome ${outcome}`);
+    }
+    const hero = state.heroes.find((row) => row.char_id === String(heroId));
+    if (!hero) {
+      throw new ApiError(4004, 'Battle hero is no longer owned.');
+    }
+    const user = state.user_info;
+    refreshProgress(state);
+    if (multiplayer && modeId === 3) addProgress(state, 910, entry.fee);
+    if ((modeId === 3 && rank === 1) || (modeId !== 3 && win === 1)) {
+      addProgress(state, ({ 1: 200, 2: 300, 3: 400 })[modeId]);
+    }
+    for (const [type, count] of [[210, stats.get_jam], [310, stats.turret_kill],
+    [600, stats.get_potion], [610, stats.total_kill], [620, stats.first_kill],
+    [630, modeId !== 3 && mvp === String(account.gsn) ? 1 : 0]]) {
+      addProgress(state, type, count);
+    }
+    refreshModes(state);
+    const modeState = state.battle_mode.find((row) => row.modeId === String(modeId));
+    const remaining = Math.max(0, settings.BonusGold - Number(modeState.bonusGold));
+    const winGold = Math.min(remaining, reward.GetBonusGold);
+    const mvpGold = mvp === String(account.gsn) && modeId !== 3
+      ? Math.min(remaining - winGold, reward.GetMvpGold) : 0;
+    modeState.bonusGold = String(Number(modeState.bonusGold) + winGold + mvpGold);
+    user.gold = String(Number(user.gold) + winGold + mvpGold);
+
+    const oldTrophy = Number(hero.trophy);
+    hero.trophy = String(Math.max(0, oldTrophy + reward.GetTrophy));
+    const weeklyGain = Math.max(0, Number(hero.trophy) - oldTrophy);
+    db.prepare(`
+      INSERT INTO weekly_scores (week_start, gsn, score) VALUES (?, ?, ?)
+      ON CONFLICT (week_start, gsn) DO UPDATE SET score = score + excluded.score
+    `).run(rankingWeek(now).start, account.gsn, weeklyGain);
+    db.prepare(`INSERT OR IGNORE INTO league_members (week_start, gsn, league_id) VALUES (?, ?, ?)`)
+      .run(rankingWeek(now).start, account.gsn, Number(user.grade));
+    user.trophy_sum = String(state.heroes.reduce((sum, row) => sum + Number(row.trophy), 0));
+    user.trophy_max = String(Math.max(Number(user.trophy_max), Number(user.trophy_sum)));
+    if ((modeId === 3 && rank === 1) || (modeId !== 3 && win === 1)) {
+      user.win_sum = String(Number(user.win_sum) + 1);
+    }
+    user.exp = String(Math.min(levels[levels.length - 1].AccumulateExp, Number(user.exp) + reward.GetExp));
+    const oldLevel = Number(user.level);
+    const newLevel = levels.filter((row) => row.AccumulateExp <= Number(user.exp)).at(-1).UserLevel;
+    for (const level of levels.filter((row) => row.UserLevel > oldLevel && row.UserLevel <= newLevel)) {
+      for (let i = 1; i <= 2; i++) {
+        const type = level[`LevelUpReward${i}Type`];
+        if (type !== 0) {
+          const key = type === 5 ? 'gold' : 'jewel';
+          user[key] = String(Number(user[key]) + level[`LevelUpReward${i}Count`]);
+        }
+      }
+    }
+    user.level = String(newLevel);
+    if (reward.GetEntryFee > 0) {
+      if (![5, 6].includes(settings.EntryFeeType)) {
+        throw new Error(`Unsupported payout currency for mode ${modeId}`);
+      }
+      const key = settings.EntryFeeType === 5 ? 'gold' : 'jewel';
+      user[key] = String(Number(user[key]) + reward.GetEntryFee);
+    }
+
+    let chestId = 0;
+    const roll = crypto.randomInt(10000);
+    let cumulative = 0;
+    for (let i = 1; i <= 3; i++) {
+      cumulative += reward[`GetChestRate_${i}`];
+      if (roll < cumulative) {
+        chestId = reward[`GetChestID_${i}`];
+        break;
+      }
+    }
+    let chestReceive = 0;
+    if (chestId > 0) {
+      const slot = state.chest_info.find((row) => Number(row.slot_id) >= 3 && row.chest_id === '0');
+      chestReceive = slot ? 1 : -1;
+      if (slot) {
+        slot.chest_id = String(chestId);
+        slot.chest_instance = crypto.randomUUID();
+        slot.complete_type = '0';
+        slot.complete_value = '0';
+      }
+    }
+    const play = state.chest_info.find((row) => row.slot_id === '2');
+    play.complete_value = String(Math.min(playChest.OpenTime, Number(play.complete_value) + 1));
+    const response = {
+      result: '1', accExp: user.exp, trophy: String(Number(hero.trophy) - oldTrophy),
+      winGold: String(winGold), mvpGold: String(mvpGold), boosterGold: '0',
+      chestReceive: String(chestReceive),
+      chestGrade: chestId === 0 ? '0' : String(chests.find((row) => row.ChestID === chestId).ChestGrade),
+      entryFeeType: String(settings.EntryFeeType), entryFee: String(reward.GetEntryFee),
+    };
+    saveState(account.gsn, state);
+    db.prepare('UPDATE battles SET result_request = ?, result_json = ? WHERE gsn = ? AND room_id = ?')
+      .run(normalized, JSON.stringify(response), account.gsn, roomId);
+    return response;
+  }
+
+  function royaleFee(state) {
+    const settings = modes.find(row => row.ModeID === 3);
+    if (settings.EntryFeeType !== 6) throw new Error('Expected Diamond entry for Battle Royale.');
+    if (Number(state.user_info.jewel) < settings.EntryFee) {
+      throw new ApiError(4003, 'Not enough Diamonds for Battle Royale.');
+    }
+    return settings.EntryFee;
+  }
+
+  function registerRoomBattle(roomId, modeId, mapIdx, profiles) {
+    if (!development || ![1, 2, 3].includes(modeId)
+      || (modeId !== 3 && modes.find(row => row.ModeID === modeId)?.EntryFee !== 0)) {
+      throw new Error('Unsupported Dev room.');
+    }
+    transaction(() => {
+      const insert = db.prepare('INSERT INTO battles (gsn, room_id, entry_json, created_at) VALUES (?, ?, ?, ?)');
+      for (const player of profiles) {
+        const identity = { mode: modeId, hero: player.char_id, map: mapIdx };
+        const entry = { identity, multiplayer: true };
+        if (modeId === 3) {
+          const state = JSON.parse(db.prepare('SELECT state_json FROM accounts WHERE gsn = ?').get(player.gsn).state_json);
+          entry.fee = royaleFee(state);
+          state.user_info.jewel = String(Number(state.user_info.jewel) - entry.fee);
+          saveState(player.gsn, state);
+        }
+        insert.run(player.gsn, roomId, JSON.stringify(entry), Date.now());
+      }
+    });
+  }
+
+  // Defer spend progress until the fee is final so cancelled duels cannot advance quests.
+  function closeRoyaleEntries(roomId, participants, refund) {
+    if (!development) throw new Error('Multiplayer settlement is Dev only.');
+    transaction(() => {
+      for (const gsn of participants) {
+        const battle = db.prepare(`SELECT entry_json, state_json FROM battles JOIN accounts USING (gsn)
+          WHERE room_id = ? AND gsn = ? AND result_json IS NULL`).get(roomId, gsn);
+        if (!battle) continue;
+        const entry = JSON.parse(battle.entry_json);
+        if (!entry.multiplayer || entry.identity.mode !== 3) throw new Error('Invalid Battle Royale entry.');
+        const state = JSON.parse(battle.state_json);
+        if (refund) state.user_info.jewel = String(Number(state.user_info.jewel) + entry.fee);
+        else addProgress(state, 910, entry.fee);
+        saveState(gsn, state);
+        db.prepare('UPDATE battles SET result_json = ?, result_request = ? WHERE gsn = ? AND room_id = ?')
+          .run(JSON.stringify({ reason: refund ? 'refunded' : 'forfeit' }), '{}', gsn, roomId);
+      }
+    });
+  }
+
+  function finishRoomBattle(roomId, modeId, mapIdx, profiles, participants, standings) {
+    if (!development) throw new Error('Multiplayer settlement is Dev only.');
+    const now = Date.now();
+    settleLeagueWeeks(now);
+    const { scoreA, scoreB, mvp, rows } = standings;
     return transaction(() => {
-      const battle = db.prepare('SELECT * FROM battles WHERE gsn = ? AND room_id = ?')
-        .get(account.gsn, roomId);
-      if (!battle) {
-        throw new ApiError(4003, 'Battle entry is missing. Start a new battle from the lobby.');
+    const receipts = new Map();
+    for (const gsn of participants) {
+      const account = db.prepare('SELECT * FROM accounts WHERE gsn = ?').get(gsn);
+      const row = rows.find((p) => p.gsn === gsn);
+      const heroId = profiles[row.slot].char_id;
+      if (modeId === 3) {
+        const identity = { modeId, heroId, mapIdx, win: 0, rank: row.rank, mvp: '0' };
+        const stats = { total_kill: row.kills, get_potion: row.totalPotions, get_jam: 0, turret_kill: 0,
+          first_kill: Number(row.firstKill), deaths: row.deaths };
+        const reward = recordBattle(account, JSON.parse(account.state_json), now, roomId, identity, stats, true);
+        receipts.set(gsn, { rank: row.rank, kills: row.kills, reward });
+        continue;
       }
-      const entry = JSON.parse(battle.entry_json);
-      if (entry.identity.mode !== modeId || entry.identity.hero !== heroId || entry.identity.map !== mapIdx) {
-        throw new ApiError(4003, 'Battle mode, hero or map does not match the registered entry.');
-      }
-      if (battle.result_json) {
-        const previous = JSON.parse(battle.result_request);
-        if (battle.result_request !== (previous.stats ? normalized : JSON.stringify(identity))) {
-          throw new ApiError(4003, 'This battle already has a different result.');
-        }
-        return JSON.parse(battle.result_json);
-      }
-      const reward = rewards.find((row) => row.IngameModeID === modeId
-        && row.IngameModeType === (modeId === 3 ? 2 : 1) && row.IngameResult === outcome);
-      if (!reward) {
-        throw new Error(`No reward table row for mode ${modeId}, outcome ${outcome}`);
-      }
-      const hero = state.heroes.find((row) => row.char_id === String(heroId));
-      if (!hero) {
-        throw new ApiError(4004, 'Battle hero is no longer owned.');
-      }
-      const user = state.user_info;
-      refreshProgress(state);
-      if ((modeId === 3 && rank === 1) || (modeId !== 3 && win === 1)) {
-        addProgress(state, ({ 1: 200, 2: 300, 3: 400 })[modeId]);
-      }
-      for (const [type, count] of [[210, stats.get_jam], [310, stats.turret_kill],
-      [600, stats.get_potion], [610, stats.total_kill], [620, stats.first_kill],
-      [630, modeId !== 3 && mvp === String(account.gsn) ? 1 : 0]]) {
-        addProgress(state, type, count);
-      }
-      refreshModes(state);
-      const modeState = state.battle_mode.find((row) => row.modeId === String(modeId));
-      const remaining = Math.max(0, settings.BonusGold - Number(modeState.bonusGold));
-      const winGold = Math.min(remaining, reward.GetBonusGold);
-      const mvpGold = mvp === String(account.gsn) && modeId !== 3
-        ? Math.min(remaining - winGold, reward.GetMvpGold) : 0;
-      modeState.bonusGold = String(Number(modeState.bonusGold) + winGold + mvpGold);
-      user.gold = String(Number(user.gold) + winGold + mvpGold);
-
-      const oldTrophy = Number(hero.trophy);
-      hero.trophy = String(Math.max(0, oldTrophy + reward.GetTrophy));
-      const weeklyGain = Math.max(0, Number(hero.trophy) - oldTrophy);
-      db.prepare(`
-        INSERT INTO weekly_scores (week_start, gsn, score) VALUES (?, ?, ?)
-        ON CONFLICT (week_start, gsn) DO UPDATE SET score = score + excluded.score
-      `).run(rankingWeek(now).start, account.gsn, weeklyGain);
-      db.prepare(`INSERT OR IGNORE INTO league_members (week_start, gsn, league_id) VALUES (?, ?, ?)`)
-        .run(rankingWeek(now).start, account.gsn, Number(user.grade));
-      user.trophy_sum = String(state.heroes.reduce((sum, row) => sum + Number(row.trophy), 0));
-      user.trophy_max = String(Math.max(Number(user.trophy_max), Number(user.trophy_sum)));
-      if ((modeId === 3 && rank === 1) || (modeId !== 3 && win === 1)) {
-        user.win_sum = String(Number(user.win_sum) + 1);
-      }
-      user.exp = String(Math.min(levels[levels.length - 1].AccumulateExp, Number(user.exp) + reward.GetExp));
-      const oldLevel = Number(user.level);
-      const newLevel = levels.filter((row) => row.AccumulateExp <= Number(user.exp)).at(-1).UserLevel;
-      for (const level of levels.filter((row) => row.UserLevel > oldLevel && row.UserLevel <= newLevel)) {
-        for (let i = 1; i <= 2; i++) {
-          const type = level[`LevelUpReward${i}Type`];
-          if (type !== 0) {
-            const key = type === 5 ? 'gold' : 'jewel';
-            user[key] = String(Number(user[key]) + level[`LevelUpReward${i}Count`]);
-          }
-        }
-      }
-      user.level = String(newLevel);
-      if (reward.GetEntryFee > 0) {
-        if (![5, 6].includes(settings.EntryFeeType)) {
-          throw new Error(`Unsupported payout currency for mode ${modeId}`);
-        }
-        const key = settings.EntryFeeType === 5 ? 'gold' : 'jewel';
-        user[key] = String(Number(user[key]) + reward.GetEntryFee);
-      }
-
-      let chestId = 0;
-      const roll = crypto.randomInt(10000);
-      let cumulative = 0;
-      for (let i = 1; i <= 3; i++) {
-        cumulative += reward[`GetChestRate_${i}`];
-        if (roll < cumulative) {
-          chestId = reward[`GetChestID_${i}`];
-          break;
-        }
-      }
-      let chestReceive = 0;
-      if (chestId > 0) {
-        const slot = state.chest_info.find((row) => Number(row.slot_id) >= 3 && row.chest_id === '0');
-        chestReceive = slot ? 1 : -1;
-        if (slot) {
-          slot.chest_id = String(chestId);
-          slot.chest_instance = crypto.randomUUID();
-          slot.complete_type = '0';
-          slot.complete_value = '0';
-        }
-      }
-      const play = state.chest_info.find((row) => row.slot_id === '2');
-      play.complete_value = String(Math.min(playChest.OpenTime, Number(play.complete_value) + 1));
-      const response = {
-        result: '1', accExp: user.exp, trophy: String(Number(hero.trophy) - oldTrophy),
-        winGold: String(winGold), mvpGold: String(mvpGold), boosterGold: '0',
-        chestReceive: String(chestReceive),
-        chestGrade: chestId === 0 ? '0' : String(chests.find((row) => row.ChestID === chestId).ChestGrade),
-        entryFeeType: String(settings.EntryFeeType), entryFee: String(reward.GetEntryFee),
+      const win = scoreA === scoreB ? 3 : (scoreA > scoreB) === (row.slot % 2 === 0) ? 1 : 2;
+      const identity = { modeId, heroId, mapIdx, win, rank: 0, mvp };
+      const stats = {
+        total_kill: row.kills, get_potion: row.totalPotions, get_jam: row.collected, turret_kill: row.turretKills,
+        ...(modeId === 2 && { tower_damage: row.towerDamage }),
+        first_kill: Number(row.firstKill), deaths: row.deaths, scoreA, scoreB,
       };
-      saveState(account.gsn, state);
-      db.prepare('UPDATE battles SET result_request = ?, result_json = ? WHERE gsn = ? AND room_id = ?')
-        .run(normalized, JSON.stringify(response), account.gsn, roomId);
-      return response;
+      const reward = recordBattle(account, JSON.parse(account.state_json), now, roomId, identity, stats, true);
+      receipts.set(gsn, { win, mvp, scoreA, scoreB, reward });
+    }
+    return receipts;
     });
   }
 
@@ -1273,38 +1382,39 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     const memberId = required(fields, 'memberId');
     const udid = required(fields, 'udid');
     if (required(fields, 'memberType') !== '1') {
-      throw new ApiError(4003, 'Only local guest accounts are supported. Google/Apple login is not implemented.');
+    throw new ApiError(4003, 'Only local guest accounts are supported. Google/Apple login is not implemented.');
     }
     if (memberId !== udid) {
-      throw new ApiError(4000, 'Guest memberId must equal udid.');
+    throw new ApiError(4000, 'Guest memberId must equal udid.');
     }
     return transaction(() => {
-      let account = db.prepare('SELECT * FROM accounts WHERE member_id = ?').get(memberId);
-      if (fields.gsn && fields.gsn !== String(account?.gsn)) {
-        const claimed = db.prepare('SELECT gsn FROM accounts WHERE CAST(gsn AS TEXT) = ?').get(fields.gsn);
-        if (claimed) {
-          throw new ApiError(4001, 'Account does not belong to this guest identity.');
-        }
-        // An unknown legacy GSN cannot restore old server data; use this guest identity.
+    let account = db.prepare('SELECT * FROM accounts WHERE member_id = ?').get(memberId);
+    if (fields.gsn && fields.gsn !== String(account?.gsn)) {
+      const claimed = db.prepare('SELECT gsn FROM accounts WHERE CAST(gsn AS TEXT) = ?').get(fields.gsn);
+      if (claimed) {
+        throw new ApiError(4001, 'Account does not belong to this guest identity.');
       }
-      const now = new Date();
-      if (!account) {
-        const inserted = db.prepare('INSERT INTO accounts (member_id, state_json) VALUES (?, ?)')
-          .run(memberId, JSON.stringify(newState(now)));
-        account = db.prepare('SELECT * FROM accounts WHERE gsn = ?').get(inserted.lastInsertRowid);
-      }
-      saveState(account.gsn, JSON.parse(account.state_json));
-      const token = crypto.randomBytes(32).toString('hex');
-      const hash = crypto.createHash('sha256').update(token).digest('hex');
-      db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now.getTime());
-      db.prepare('INSERT INTO sessions (token_hash, gsn, expires_at) VALUES (?, ?, ?)')
-        .run(hash, account.gsn, now.getTime() + 86400000);
-      return {
-        result: account.tutorial_completed ? '1' : '2',
-        country: 'G9',
-        gsn: String(account.gsn),
-        sessionid: token,
-      };
+      // An unknown legacy GSN cannot restore old server data; use this guest identity.
+    }
+    const now = new Date();
+    if (!account) {
+      const inserted = db.prepare('INSERT INTO accounts (member_id, state_json) VALUES (?, ?)')
+        .run(memberId, JSON.stringify(newState(now)));
+      account = db.prepare('SELECT * FROM accounts WHERE gsn = ?').get(inserted.lastInsertRowid);
+    }
+    const state = JSON.parse(account.state_json);
+    saveState(account.gsn, state);
+    const token = crypto.randomBytes(32).toString('hex');
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now.getTime());
+    db.prepare('INSERT INTO sessions (token_hash, gsn, expires_at) VALUES (?, ?, ?)')
+      .run(hash, account.gsn, now.getTime() + 86400000);
+    return {
+      result: account.tutorial_completed ? '1' : '2',
+      country: 'G9',
+      gsn: String(account.gsn),
+      sessionid: token,
+    };
     });
   }
 
@@ -1313,11 +1423,11 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     const gsn = required(fields, 'gsn');
     const hash = crypto.createHash('sha256').update(token).digest('hex');
     const account = db.prepare(`
-      SELECT a.* FROM accounts a JOIN sessions s ON s.gsn = a.gsn
-      WHERE s.token_hash = ? AND s.expires_at > ? AND CAST(a.gsn AS TEXT) = ?
+    SELECT a.*, s.expires_at AS session_expires_at FROM accounts a JOIN sessions s ON s.gsn = a.gsn
+    WHERE s.token_hash = ? AND s.expires_at > ? AND CAST(a.gsn AS TEXT) = ?
     `).get(hash, Date.now(), gsn);
     if (!account) {
-      throw new ApiError(4001, 'Invalid, expired or mismatched session. Log in again.');
+    throw new ApiError(4001, 'Invalid, expired or mismatched session. Log in again.');
     }
     return account;
   }
@@ -1330,216 +1440,245 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   function dispatch(fields) {
     const now = Date.now();
     const pg = required(fields, 'pg');
+    if (pg === 'check_login' && minimum) {
+      const current = appVersionParts(fields.app_version);
+      const difference = current?.findIndex((part, i) => part !== minimum[i]);
+      if (!current || (difference !== -1 && current[difference] < minimum[difference])) {
+        throw new ApiError(4260, `Update the game to ${minAppVersion} or later.`);
+      }
+    }
     if (pg !== 'check_login') {
-      authenticatedAccount(fields);
+    authenticatedAccount(fields);
     }
     settleLeagueWeeks(now);
     if (pg === 'check_login') {
-      return login(fields);
+    return login(fields);
     }
     const account = authenticatedAccount(fields);
     if (account.tutorial_completed) {
-      deliverWelcome(account.gsn, now);
+    deliverWelcome(account.gsn, now);
     }
     const state = JSON.parse(account.state_json);
     if (state.chest_info.some((chest) => !chest.chest_instance)) {
-      for (const chest of state.chest_info) {
-        if (!chest.chest_instance) {
-          chest.chest_instance = crypto.randomUUID();
-        }
+    for (const chest of state.chest_info) {
+      if (!chest.chest_instance) {
+        chest.chest_instance = crypto.randomUUID();
       }
-      saveState(account.gsn, state);
+    }
+    saveState(account.gsn, state);
     }
     switch (pg) {
-      case 'store_catalog':
-      case 'store_pending':
-      case 'store_identity':
-      case 'store_begin':
-      case 'store_redeem':
-      case 'amazon_purchase':
-      case 'google_play_prepare':
-      case 'google_play_purchase':
-      case 'ad_prepare':
-      case 'ad_claim':
-        return monetization.handle(fields, account, now);
-      case 'post_getpostlist':
-      case 'post_read':
-      case 'post_receive':
-      case 'post_postdelete':
-        if (!account.tutorial_completed) {
-          throw new ApiError(4003, 'Complete the tutorial before using the mailbox.');
-        }
-        return pg === 'post_getpostlist' ? mailList(fields, account, now)
-          : mailMutation(fields, account, state, now);
-      case 'league_list':
-      case 'league_weekly':
-      case 'league_rewardclaim':
-      case 'league_ack':
-        if (!account.tutorial_completed) {
-          throw new ApiError(4003, 'Complete the tutorial before using leagues.');
-        }
-        if (pg === 'league_list') {
-          return leagueList(account, state, now);
-        }
-        if (pg === 'league_weekly') {
-          return pendingSeason(account.gsn);
-        }
-        return pg === 'league_rewardclaim' ? leagueClaim(fields, account, state) : leagueAck(fields, account, state);
-      case 'quest_daily':
-      case 'achievement_list':
-      case 'quest_complete':
-      case 'achievement_complete':
-        if (!account.tutorial_completed) {
-          throw new ApiError(4003, 'Complete the tutorial before using quests and achievements.');
-        }
-        if (pg === 'quest_complete' || pg === 'achievement_complete') {
-          return progressClaim(fields, account, state, pg === 'quest_complete' ? 1 : 2);
-        }
-        return transaction(() => {
-          saveState(account.gsn, state);
-          return {
-            list: questList(state, pg === 'quest_daily' ? 1 : 2),
-            quest_day: state.progress.day,
-            next_reset: utcTime(new Date(Date.parse(`${state.progress.day}T00:00:00Z`) + 86400000)),
-            quest_cnt: state.user_info.quest_cnt, achievement_cnt: state.user_info.achievement_cnt,
-          };
-        });
-      case 'shop_getshopinfo':
-        if (!account.tutorial_completed) {
-          throw new ApiError(4003, 'Complete the tutorial before using the shop.');
-        }
-        return transaction(() => {
-          refreshShop(state);
-          saveState(account.gsn, state);
-          return {
-            booster_gold_max: '0', booster_gold: '0', shop_info: shopInfo(state),
-            curGold: state.user_info.gold, curJewel: state.user_info.jewel,
-          };
-        });
-      case 'shop_buyitem':
-      case 'shop_freechest':
-        if (!account.tutorial_completed) {
-          throw new ApiError(4003, 'Complete the tutorial before using the shop.');
-        }
-        return pg === 'shop_buyitem' ? shopBuy(fields, account, state) : shopFree(fields, account, state);
-      case 'ranking_list':
-        return ranking(account, state, false, now);
-      case 'ranking_weekly':
-        return ranking(account, state, true, now);
-      case 'chest_open':
-        return chestOpen(fields, account, state);
-      case 'character_upgradeskill':
-        return heroUpgrade(fields, account, state);
-      case 'game_entryfee':
-        return battleEntry(fields, account, state);
-      case 'game_singleresult':
-        return battleResult(fields, account, state, now);
-      case 'check_lobby': {
-        refreshModes(state);
+    case 'store_catalog':
+    case 'store_pending':
+    case 'store_identity':
+    case 'store_begin':
+    case 'store_redeem':
+    case 'amazon_purchase':
+    case 'google_play_prepare':
+    case 'google_play_purchase':
+    case 'ad_prepare':
+    case 'ad_claim':
+      if (development) {
+        throw new ApiError(4003, 'Payments and rewarded ads are disabled in development.');
+      }
+      return monetization.handle(fields, account, now);
+    case 'post_getpostlist':
+    case 'post_read':
+    case 'post_receive':
+    case 'post_postdelete':
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Complete the tutorial before using the mailbox.');
+      }
+      return pg === 'post_getpostlist' ? mailList(fields, account, now)
+        : mailMutation(fields, account, state, now);
+    case 'league_list':
+    case 'league_weekly':
+    case 'league_rewardclaim':
+    case 'league_ack':
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Complete the tutorial before using leagues.');
+      }
+      if (pg === 'league_list') {
+        return leagueList(account, state, now);
+      }
+      if (pg === 'league_weekly') {
+        return pendingSeason(account.gsn);
+      }
+      return pg === 'league_rewardclaim' ? leagueClaim(fields, account, state) : leagueAck(fields, account, state);
+    case 'quest_daily':
+    case 'achievement_list':
+    case 'quest_complete':
+    case 'achievement_complete':
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Complete the tutorial before using quests and achievements.');
+      }
+      if (pg === 'quest_complete' || pg === 'achievement_complete') {
+        return progressClaim(fields, account, state, pg === 'quest_complete' ? 1 : 2);
+      }
+      return transaction(() => {
         saveState(account.gsn, state);
         return {
-          user_info: state.user_info, chest_info: state.chest_info,
-          battle_mode: state.battle_mode, purchase: state.purchase,
-          tutorial_completed: account.tutorial_completed ? '1' : '0',
+          list: questList(state, pg === 'quest_daily' ? 1 : 2),
+          quest_day: state.progress.day,
+          next_reset: utcTime(new Date(Date.parse(`${state.progress.day}T00:00:00Z`) + 86400000)),
+          quest_cnt: state.user_info.quest_cnt, achievement_cnt: state.user_info.achievement_cnt,
         };
+      });
+    case 'shop_getshopinfo':
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Complete the tutorial before using the shop.');
       }
-      case 'character_getlist': {
-        const id = required(fields, 'char_id');
-        const heroes = id === '0' ? state.heroes : state.heroes.filter((hero) => hero.char_id === id);
-        if (heroes.length === 0) {
-          throw new ApiError(4004, 'Character is not owned by this account.');
-        }
-        // NetHeroInfo.set_data reads .str rather than a nested JSON object.
-        return { characterList: heroes.map((hero) => JSON.stringify(hero)) };
+      return transaction(() => {
+        refreshShop(state);
+        saveState(account.gsn, state);
+        return {
+          booster_gold_max: '0', booster_gold: '0', shop_info: shopInfo(state),
+          curGold: state.user_info.gold, curJewel: state.user_info.jewel,
+        };
+      });
+    case 'shop_buyitem':
+    case 'shop_freechest':
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Complete the tutorial before using the shop.');
       }
-      case 'user_nickupdate': {
-        const nickname = required(fields, 'nickname', 12);
-        if (nickname.trim() !== nickname || /[\u0000-\u001f\u007f]/.test(nickname)) {
-          throw new ApiError(4000, 'Nickname must be 1-12 characters without surrounding whitespace or controls.');
-        }
-        if (account.tutorial_completed) {
-          if (state.user_info.nickname === nickname) {
-            return { nick: nickname };
-          }
-          throw new ApiError(4003, 'Free tutorial nickname change has already been used.');
-        }
-        return transaction(() => {
-          state.user_info.nickname = nickname;
-          state.user_info.gold = String(Number(state.user_info.gold) + common.TutoReward_Gold);
-          state.user_info.jewel = String(Number(state.user_info.jewel) + common.TutoReward_Jewel);
-          state.chest_info[2].chest_id = String(tutorialChest.ChestID);
-          state.chest_info[2].chest_instance = crypto.randomUUID();
-          deliverWelcome(account.gsn, now);
-          saveState(account.gsn, state);
-          db.prepare('UPDATE accounts SET tutorial_completed = 1 WHERE gsn = ?').run(account.gsn);
+      return pg === 'shop_buyitem' ? shopBuy(fields, account, state) : shopFree(fields, account, state);
+    case 'ranking_list':
+      return ranking(account, state, false, now);
+    case 'ranking_weekly':
+      return ranking(account, state, true, now);
+    case 'chest_open':
+      return chestOpen(fields, account, state);
+    case 'character_upgradeskill':
+      return heroUpgrade(fields, account, state);
+    case 'game_entryfee':
+      return battleEntry(fields, account, state);
+    case 'game_singleresult':
+      return battleResult(fields, account, state, now);
+    case 'check_lobby': {
+      refreshModes(state);
+      saveState(account.gsn, state);
+      return {
+        user_info: state.user_info, chest_info: state.chest_info,
+        battle_mode: state.battle_mode, purchase: state.purchase,
+        tutorial_completed: account.tutorial_completed ? '1' : '0',
+      };
+    }
+    case 'character_getlist': {
+      const id = required(fields, 'char_id');
+      const heroes = id === '0' ? state.heroes : state.heroes.filter((hero) => hero.char_id === id);
+      if (heroes.length === 0) {
+        throw new ApiError(4004, 'Character is not owned by this account.');
+      }
+      // NetHeroInfo.set_data reads .str rather than a nested JSON object.
+      return { characterList: heroes.map((hero) => JSON.stringify(hero)) };
+    }
+    case 'user_nickupdate': {
+      const nickname = required(fields, 'nickname', 12);
+      if (nickname.trim() !== nickname || /[\u0000-\u001f\u007f]/.test(nickname)) {
+        throw new ApiError(4000, 'Nickname must be 1-12 characters without surrounding whitespace or controls.');
+      }
+      if (account.tutorial_completed) {
+        if (state.user_info.nickname === nickname) {
           return { nick: nickname };
-        });
-      }
-      case 'chest_unlock': {
-        if (!account.tutorial_completed) {
-          throw new ApiError(4003, 'Complete the tutorial before unlocking reward chests.');
         }
-        return mutation(fields, account, state, ['slot_id', 'chest_id', 'chest_instance'], () => {
-          const chest = ownedChest(fields, state, 3);
-          if (chest.complete_type === '1') {
-            return { completeValue: chest.complete_value };
-          }
-          if (chest.complete_type !== '0') {
-            throw new ApiError(4003, 'Chest cannot be unlocked in its current state.');
-          }
-          if (state.chest_info.some((row) => Number(row.slot_id) >= 3 && row.complete_type === '1'
-            && row.complete_value > utcTime(new Date()))) {
-            throw new ApiError(4003, 'Another reward chest is already unlocking.');
-          }
-          const settings = chests.find((row) => String(row.ChestID) === chest.chest_id);
-          chest.complete_type = '1';
-          chest.complete_value = utcTime(new Date(Date.now() + settings.OpenTime * 60000));
-          return { completeValue: chest.complete_value };
-        });
+        throw new ApiError(4003, 'Free tutorial nickname change has already been used.');
       }
-      default:
-        throw new ApiError(4004, `API ${pg} is not implemented on the local server.`);
+      return transaction(() => {
+        state.user_info.nickname = nickname;
+        state.user_info.gold = String(Number(state.user_info.gold) + common.TutoReward_Gold);
+        state.user_info.jewel = String(Number(state.user_info.jewel) + common.TutoReward_Jewel);
+        state.chest_info[2].chest_id = String(tutorialChest.ChestID);
+        state.chest_info[2].chest_instance = crypto.randomUUID();
+        deliverWelcome(account.gsn, now);
+        saveState(account.gsn, state);
+        db.prepare('UPDATE accounts SET tutorial_completed = 1 WHERE gsn = ?').run(account.gsn);
+        return { nick: nickname };
+      });
+    }
+    case 'chest_unlock': {
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Complete the tutorial before unlocking reward chests.');
+      }
+      return mutation(fields, account, state, ['slot_id', 'chest_id', 'chest_instance'], () => {
+        const chest = ownedChest(fields, state, 3);
+        if (chest.complete_type === '1') {
+          return { completeValue: chest.complete_value };
+        }
+        if (chest.complete_type !== '0') {
+          throw new ApiError(4003, 'Chest cannot be unlocked in its current state.');
+        }
+        if (state.chest_info.some((row) => Number(row.slot_id) >= 3 && row.complete_type === '1'
+          && row.complete_value > utcTime(new Date()))) {
+          throw new ApiError(4003, 'Another reward chest is already unlocking.');
+        }
+        const settings = chests.find((row) => String(row.ChestID) === chest.chest_id);
+        chest.complete_type = '1';
+        chest.complete_value = utcTime(new Date(Date.now() + settings.OpenTime * 60000));
+        return { completeValue: chest.complete_value };
+      });
+    }
+    default:
+      throw new ApiError(4004, `API ${pg} is not implemented on the local server.`);
     }
   }
 
   return {
+    registerRoomBattle,
+    finishRoomBattle,
+    closeRoyaleEntries,
+    authenticateSocket(fields) {
+    const account = authenticatedAccount(fields);
+    return { gsn: String(account.gsn), expiresAt: account.session_expires_at };
+    },
+    matchPlayer(gsn, heroId, modeId) {
+    const account = db.prepare('SELECT tutorial_completed, state_json FROM accounts WHERE gsn = ?').get(gsn);
+    if (!account) throw new ApiError(4001, 'Account not found.');
+    requireBattleTutorial(account);
+    const state = JSON.parse(account.state_json);
+    const hero = battleHero(state, heroId);
+    if (modeId === 3) royaleFee(state);
+    return {
+      gsn, nickname: state.user_info.nickname, country: 'G9', char_id: heroId,
+      health_lv: Number(hero.health_lv), primary_lv: Number(hero.primary_lv), super_lv: Number(hero.super_lv),
+    };
+    },
     async handle(request) {
-      let pg = '(unparsed)';
-      try {
-        const fields = await readForm(request);
-        pg = fields.pg || '(missing)';
-        const data = await dispatch(fields);
-        console.log(`API ${pg} -> success`);
-        return { status: 200, body: { result: 'success', data } };
-      } catch (error) {
-        if (error instanceof ApiError) {
-          console.warn(`API ${pg} -> ${error.code}: ${error.message}`);
-          return {
-            status: error.status,
-            body: { result: 'error', data: { code: error.code, message: error.message } },
-          };
-        }
-        console.error(`API ${pg} failed:`, error);
+    let pg = '(unparsed)';
+    try {
+      const fields = await readForm(request);
+      pg = fields.pg || '(missing)';
+      const data = await dispatch(fields);
+      console.log(`API ${pg} -> success`);
+      return { status: 200, body: { result: 'success', data } };
+    } catch (error) {
+      if (error instanceof ApiError) {
+        console.warn(`API ${pg} -> ${error.code}: ${error.message}`);
         return {
-          status: 500,
-          body: { result: 'error', data: { code: '5000', message: 'Local database or server failure. Check server logs.' } },
+          status: error.status,
+          body: { result: 'error', data: { code: error.code, message: error.message } },
         };
       }
+      console.error(`API ${pg} failed:`, error);
+      return {
+        status: 500,
+        body: { result: 'error', data: { code: '5000', message: 'Local database or server failure. Check server logs.' } },
+      };
+    }
     },
     rewardCallback(url) {
-      try {
-        return { status: 200, body: monetization.callback(url) };
-      } catch (error) {
-        if (error instanceof ApiError) {
-          console.warn(`Vungle callback -> ${error.code}: ${error.message}`);
-          return { status: error.status, body: { error: error.message } };
-        }
-        console.error('Vungle callback failed:', error);
-        return { status: 500, body: { error: 'Reward callback failed. Retry this transaction.' } };
+    try {
+      return { status: 200, body: monetization.callback(url) };
+    } catch (error) {
+      if (error instanceof ApiError) {
+        console.warn(`Vungle callback -> ${error.code}: ${error.message}`);
+        return { status: error.status, body: { error: error.message } };
       }
+      console.error('Vungle callback failed:', error);
+      return { status: 500, body: { error: 'Reward callback failed. Retry this transaction.' } };
+    }
     },
     close() {
-      db.close();
+    db.close();
     },
   };
 }

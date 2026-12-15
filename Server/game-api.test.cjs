@@ -5,15 +5,15 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
-const { createBootstrapServer } = require('./bootstrap-server.cjs');
+const { createBootstrapServer, developmentOptions } = require('./bootstrap-server.cjs');
 
 const project = path.join(__dirname, '..');
 const table = (name) => JSON.parse(fs.readFileSync(path.join(
   project, 'Assets', 'Resources', 'jsonres', `JSON${name}Table.json`,
 ), 'utf8'));
 
-async function start(databasePath = ':memory:') {
-  const server = createBootstrapServer({ databasePath });
+async function start(databasePath = ':memory:', options = {}) {
+  const server = createBootstrapServer({ ...options, databasePath });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -21,6 +21,7 @@ async function start(databasePath = ':memory:') {
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   return {
     baseUrl,
+    io: server.io,
     async post(fields, multipart = false) {
       let body = new URLSearchParams(fields);
       if (multipart) {
@@ -34,6 +35,10 @@ async function start(databasePath = ':memory:') {
       return response.json();
     },
     async close() {
+      if (server.io) {
+        await server.io.close();
+        return;
+      }
       await new Promise((resolve, reject) => {
         server.close((error) => error ? reject(error) : resolve());
         server.closeAllConnections();
@@ -319,6 +324,1874 @@ async function play(app, login, fields) {
   success(await app.post(authenticated(login, 'game_entryfee', fields)));
   return success(await app.post(authenticated(login, 'game_singleresult', fields)));
 }
+
+test('Dev ignores the retired all-heroes flag and preserves normal hero ownership on login', async (t) => {
+  const app = await start(':memory:', developmentOptions({ DEV_ALL_HEROES: 'true' }));
+  const normal = await start();
+  t.after(() => Promise.all([app.close(), normal.close()]));
+  const identity = guest();
+  const list = async (server, login) => success(await server.post(authenticated(login,
+    'character_getlist', { char_id: '0' }))).characterList.map(JSON.parse);
+  const starters = await list(normal, await normal.post(identity));
+  const login = await app.post(identity);
+  success(await app.post(authenticated(login, 'user_nickupdate', { nickname: 'Tester' })));
+  const heroes = await list(app, login);
+  assert.equal(heroes.length, 2);
+  assert.deepEqual(heroes, starters);
+  error(await app.post(authenticated(login, 'game_entryfee', battleFields(2, { play_char_id: '201005' }))), '4004');
+  const returning = await app.post({ ...identity, gsn: login.data.gsn });
+  assert.equal(success(returning).result, '1');
+  assert.deepEqual(await list(app, returning), heroes);
+});
+
+test('local Dev isolates its API, preserves bot battles and disables payments', async (t) => {
+  const options = developmentOptions({});
+  assert.equal(path.basename(options.databasePath), 'game-dev.sqlite');
+  assert.throws(() => createBootstrapServer({ development: true }), /production database/);
+  assert.throws(() => developmentOptions({ MULTIPLAYER_ENABLED: 'yes' }), /true or false/);
+  const app = await start(':memory:', options);
+  t.after(() => app.close());
+  assert.equal(app.io, undefined);
+  const config = await (await fetch(`${app.baseUrl}/mph_config.json`)).json();
+  assert.equal(config.environment, 'development');
+  assert.equal(config.api, 'http://127.0.0.1:3100/mph');
+  assert.equal(config.host, '127.0.0.1');
+  assert.equal(config.port, '3100');
+  assert.equal(config.multiplayer_enabled, false);
+  const login = await battleGuest(app);
+  await play(app, login, battleFields());
+  for (const operation of ['store_catalog', 'google_play_prepare', 'amazon_purchase', 'ad_prepare']) {
+    error(await app.post(authenticated(login, operation)), '4003');
+  }
+  assert.equal((await fetch(`${app.baseUrl}/vungle/reward`)).status, 404);
+});
+
+test('Dev multiplayer opt-in publishes only team jam and does not affect legacy config', async (t) => {
+  const dev = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => dev.close());
+  const legacy = await start(':memory:', { multiplayerEnabled: true });
+  t.after(() => legacy.close());
+  assert.equal(legacy.io, undefined);
+  const config = await (await fetch(`${dev.baseUrl}/mph_config.json`)).json();
+  assert.equal(config.multiplayer_enabled, true);
+  assert.deepEqual(config.multiplayer_modes, [1]);
+  assert.equal(config.match_timeout, 10);
+  assert.equal(config.max_real_players, 6);
+  assert.throws(() => developmentOptions({ MAX_REAL_PLAYERS: '7' }), /MAX_REAL_PLAYERS/);
+  assert.equal(config.allow_bot_fill, true);
+  const original = await (await fetch(`${legacy.baseUrl}/mph_config.json`)).json();
+  assert.equal(original.multiplayer_enabled, undefined);
+  assert.equal(original.environment, undefined);
+});
+
+const nextEvent = (socket, event) => new Promise((resolve) => socket.once(event, resolve));
+
+function loginSocket(app, fields) {
+  const { io } = require('socket.io-client');
+  const socket = io(app.baseUrl, { transports: ['websocket'], reconnection: false, forceNew: true });
+  socket.emit('LOGIN', { gsn: fields.gsn, sessionid: fields.sessionid });
+  return socket;
+}
+
+test('Dev Socket.IO authenticates two guests, rejects invalid and duplicate logins and frees slots', {
+  timeout: 10000,
+}, async (t) => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const first = success(await app.post(guest()));
+  const second = success(await app.post(guest()));
+  async function connect(fields, expectedCount, expectedError) {
+    const socket = loginSocket(app, fields);
+    const response = nextEvent(socket, expectedError ? 'LOGIN_ERROR' : 'LOGIN');
+    const change = nextEvent(socket, expectedError ? 'disconnect' : 'ONLINE_COUNT');
+    if (expectedError) {
+      assert.equal((await response).code, expectedError);
+      assert.equal(await change, 'io server disconnect');
+    } else {
+      assert.deepEqual(await response, { result: 'success', gsn: fields.gsn });
+      assert.deepEqual(await change, { count: expectedCount });
+    }
+    return socket;
+  }
+
+  const a = await connect(first, 1);
+  await connect({ gsn: first.gsn }, null, '4000');
+  await connect({ ...first, sessionid: second.sessionid }, null, '4001');
+  await connect(first, null, '4003');
+  const joined = nextEvent(a, 'ONLINE_COUNT');
+  const b = await connect(second, 2);
+  assert.deepEqual(await joined, { count: 2 });
+  const left = nextEvent(a, 'ONLINE_COUNT');
+  b.disconnect();
+  assert.deepEqual(await left, { count: 1 });
+  await connect(second, 2);
+});
+
+function checkBotNames(roster) {
+  const names = table('RandomNickname');
+  const displayed = roster.map(p => p.nickname.slice(0, 12).toLowerCase());
+  for (const [i, player] of roster.entries()) {
+    if (!player.gsn.startsWith('bot-')) continue;
+    assert.ok(names.some(row => row.NickName === player.nickname && row.CountryCode === player.country));
+    assert.equal(displayed.filter(name => name === displayed[i]).length, 1);
+  }
+}
+
+test('Dev Socket.IO Team Jam validates guests, pairs opposite sides and releases the survivor', {
+  timeout: 10000,
+}, async (t) => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '2' }));
+  t.after(() => app.close());
+  const first = await battleGuest(app);
+  const second = await app.post(guest());
+  const a = loginSocket(app, first.data);
+  const b = loginSocket(app, second.data);
+  await Promise.all([nextEvent(a, 'LOGIN'), nextEvent(b, 'LOGIN')]);
+  const request = { channelno: 1, char_selection: 201001, gsn: first.data.gsn };
+  const other = { ...request, gsn: second.data.gsn };
+  async function rejected(socket, fields, code) {
+    socket.emit('MATCH_REQUEST', fields);
+    assert.equal((await nextEvent(socket, 'MATCH_ERROR')).code, code);
+  }
+  await rejected(a, other, '4001');
+  await rejected(a, { ...request, channelno: 3 }, '4000');
+  await rejected(a, { ...request, char_selection: 999999 }, '4004');
+  await rejected(b, other, '4003');
+  success(await app.post(authenticated(second, 'user_nickupdate', { nickname: 'SecondHero' })));
+  a.emit('MATCH_REQUEST', { ...request, nickname: 'Ignored', health_lv: 99 });
+  await nextEvent(a, 'MATCH_WAITING');
+  await rejected(a, request, '4003');
+  const info = Promise.all([nextEvent(a, 'MATCH_INFO'), nextEvent(b, 'MATCH_INFO')]);
+  b.emit('MATCH_REQUEST', other);
+  const [left, right] = await info;
+  assert.deepEqual(left, right);
+  assert.ok(left.roomid);
+  assert.ok([0, 1, 2].includes(left.map_idx));
+  assert.deepEqual(left.userlist, ['BattleHero', 'SecondHero'].map((nickname, i) => ({
+    gsn: [first, second][i].data.gsn, nickname, country: 'G9', char_id: 201001,
+    health_lv: 0, primary_lv: 0, super_lv: 0,
+  })));
+  await rejected(b, other, '4003');
+  const cancelled = Promise.all([nextEvent(a, 'MATCH_CANCEL'), nextEvent(b, 'MATCH_CANCEL')]);
+  a.emit('MATCH_CANCEL', {});
+  for (const event of await cancelled) {
+    assert.deepEqual(event, { roomid: left.roomid, reason: 'cancelled' });
+  }
+  a.emit('MATCH_REQUEST', request);
+  await nextEvent(a, 'MATCH_WAITING');
+  const rematch = nextEvent(a, 'MATCH_INFO');
+  b.emit('MATCH_REQUEST', other);
+  const newRoom = await rematch;
+  assert.notEqual(newRoom.roomid, left.roomid);
+  b.disconnect();
+  assert.deepEqual(await nextEvent(a, 'MATCH_CANCEL'), { roomid: newRoom.roomid, reason: 'peer_disconnected' });
+  a.emit('MATCH_REQUEST', request);
+  await nextEvent(a, 'MATCH_WAITING');
+  a.emit('MATCH_CANCEL', {});
+  assert.deepEqual(await nextEvent(a, 'MATCH_CANCEL'), { reason: 'cancelled' });
+});
+
+async function matchClient(app, nickname, channelno) {
+  const login = await app.post(guest());
+  success(await app.post(authenticated(login, 'user_nickupdate', { nickname })));
+  const socket = loginSocket(app, login.data);
+  await nextEvent(socket, 'LOGIN');
+  return { socket, login, request: { gsn: login.data.gsn, channelno, char_selection: 201001 } };
+}
+
+async function startRoyaleRoom(room, clients) {
+  const ids = room.userlist.map(p => p.gsn);
+  const points = room.userlist.map(p => p.spawn_idx);
+  assert.equal(new Set(points).size, ids.length);
+  assert.ok(points.every(i => Number.isInteger(i) && i >= 0 && i < [10, 12, 10][room.map_idx]));
+  const starts = Promise.all(clients.map(c => nextEvent(c.socket, 'START')));
+  let startCount = 0;
+  clients[0].socket.on('START', () => startCount++);
+  const join = { roomid: room.roomid, map_idx: room.map_idx, channelno: 3 };
+  for (const [i, { socket, request }] of clients.entries()) {
+    socket.emit('JOIN_ROOM', { ...join, gsn: request.gsn });
+    const ack = await nextEvent(socket, 'JOIN_ROOM');
+    assert.equal(ack.ready, i + 1);
+    assert.equal(ack.roomid, room.roomid);
+    assert.ok(Number(ack.server_ms) > 0);
+    if (i === 0 && clients.length > 1) {
+      socket.emit('JOIN_ROOM', { ...join, gsn: request.gsn });
+      assert.equal((await nextEvent(socket, 'JOIN_ROOM')).ready, 1);
+      assert.equal(startCount, 0);
+    }
+  }
+  const [start, ...others] = await starts;
+  const first = clients[0];
+  first.socket.emit('JOIN_ROOM', { ...join, gsn: first.request.gsn });
+  assert.equal((await nextEvent(first.socket, 'JOIN_ROOM')).ready, clients.length);
+  assert.equal(startCount, 1);
+  for (const other of others) assert.deepEqual(other, start);
+  assert.deepEqual(start, { ...join, userlist: ids, master: ids[0], play_seconds: 150, start_ms: start.start_ms,
+    poison_ms: [12375, 21750, 31125, 40500, 49875, 59250, 68625, 78000, 87375, 96750] });
+  assert.ok(Number(start.start_ms) > Date.now());
+  return Number(start.start_ms);
+}
+
+async function paidRoyaleDuel(t) {
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '2',
+  }));
+  t.after(() => app.close());
+  return app;
+}
+
+function checkRoyaleReceipt(receipt, roomid, reason, rank, kills) {
+  const { reward, ...standing } = receipt;
+  assert.deepEqual(standing, { roomid, reason, rank, kills });
+  const row = table('IngameReward').find(r => r.IngameModeID === 3 && r.IngameResult === rank);
+  assert.equal(reward.result, '1');
+  assert.equal(reward.entryFeeType, '6');
+  assert.equal(reward.entryFee, String(row.GetEntryFee));
+  assert.equal(reward.accExp, String(row.GetExp));
+  assert.equal(reward.trophy, String(Math.max(0, row.GetTrophy)));
+  assert.equal(reward.winGold, String(row.GetBonusGold));
+  if (rank <= 2) assert.equal(reward.chestReceive, '1');
+}
+
+test('Battle Royale starts eight solo slots and settles all tied survivors without changing team capacity',
+  { timeout: 10000 }, async t => {
+    assert.throws(() => developmentOptions({ BATTLE_ROYALE_PREVIEW: 'yes' }), /BATTLE_ROYALE_PREVIEW/);
+    assert.throws(() => developmentOptions({ BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYERS: '9' }), /MAX_REAL_PLAYERS/);
+    const app = await start(':memory:', developmentOptions({
+      MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYERS: '8',
+    }));
+    t.after(() => app.close());
+    const config = await (await fetch(`${app.baseUrl}/mph_config.json`)).json();
+    assert.deepEqual(config.multiplayer_modes, [1, 2, 3]);
+    assert.equal(config.battle_royale_preview, true);
+    for (const channelno of [1, 2]) {
+      const { socket, request } = await matchClient(app, `Team${channelno}`, channelno);
+      socket.emit('MATCH_REQUEST', request);
+      assert.equal((await nextEvent(socket, 'MATCH_WAITING')).capacity, 6);
+      socket.emit('MATCH_REQUEST', { ...request, channelno: 3 });
+      assert.equal((await nextEvent(socket, 'MATCH_ERROR')).code, '4003');
+    }
+    const clients = await Promise.all(Array.from({ length: 8 }, (_, i) => matchClient(app, `Solo${i}`, 3)));
+    const first = clients[0];
+    const lobby = async () => success(await app.post(authenticated(first.login, 'check_lobby'))).user_info;
+    const before = await lobby();
+    first.socket.emit('MATCH_REQUEST', { ...first.request, char_selection: 999999 });
+    assert.equal((await nextEvent(first.socket, 'MATCH_ERROR')).code, '4004');
+    const matches = Promise.all(clients.map(c => nextEvent(c.socket, 'MATCH_INFO')));
+    for (const [i, { socket, request }] of clients.entries()) {
+      socket.emit('MATCH_REQUEST', request);
+      if (i === 7) break;
+      const waiting = await nextEvent(socket, 'MATCH_WAITING');
+      assert.equal(waiting.capacity, 8);
+      assert.equal(waiting.count, i + 1);
+    }
+    const [room, ...others] = await matches;
+    for (const other of others) assert.deepEqual(other, room);
+    assert.equal(room.channelno, 3);
+    assert.ok([0, 1, 2].includes(room.map_idx));
+    assert.deepEqual(room.userlist.map(p => p.gsn), clients.map(c => c.request.gsn));
+    for (const invalid of [{ channelno: 1 }, { map_idx: -1 }, { gsn: clients[1].request.gsn }]) {
+      first.socket.emit('JOIN_ROOM', { ...first.request, roomid: room.roomid, map_idx: room.map_idx, ...invalid });
+      assert.equal((await nextEvent(first.socket, 'MATCH_ERROR')).code, '4003');
+    }
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const startMs = await startRoyaleRoom(room, clients);
+    t.mock.timers.setTime(startMs + 50);
+    for (const event of ['HIPASS', 'HISYNC']) {
+      first.socket.emit(event, { roomid: room.roomid, tag: 'HIT', actor: 'unknown' });
+      await nextEvent(first.socket, `${event}_ERROR`);
+    }
+    const closed = Promise.all(clients.map(c => nextEvent(c.socket, 'LEAVE_ROOM')));
+    t.mock.timers.setTime(startMs + 150000);
+    for (const event of await closed) checkRoyaleReceipt(event, room.roomid, 'timeout', 8, 0);
+    assert.equal(Number((await lobby()).jewel), Number(before.jewel) - 1);
+  });
+
+test('Battle Royale duel charges once and pays server ranks after authoritative elimination',
+  { timeout: 5000 }, async t => {
+    const app = await paidRoyaleDuel(t);
+    const a = await matchClient(app, 'DuelA', 3);
+    const b = await matchClient(app, 'DuelB', 3);
+    const lobby = async () => success(await app.post(authenticated(a.login, 'check_lobby'))).user_info;
+    const before = await lobby();
+    const matched = nextEvent(a.socket, 'MATCH_INFO');
+    for (const c of [a, b]) c.socket.emit('MATCH_REQUEST', c.request);
+    const room = await matched;
+    const { roomid } = room;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const startMs = await startRoyaleRoom(room, [a, b]);
+    assert.equal(Number((await lobby()).jewel), Number(before.jewel) - 1);
+    const forged = battleFields(3, { room_id: roomid, map_idx: String(room.map_idx) });
+    error(await app.post(authenticated(a.login, 'game_singleresult', forged)), '4003');
+    const move = { roomid, tag: 'MOVE', gsn: b.request.gsn, cPos: { x: 18, y: 0, z: 1000 } };
+    b.socket.emit('HIPASS', move);
+    await nextEvent(b.socket, 'HIPASS_ERROR');
+    t.mock.timers.setTime(startMs + 5000);
+    a.socket.emit('HIPASS', move);
+    await nextEvent(a.socket, 'HIPASS_ERROR');
+    b.socket.emit('HIPASS', move);
+    assert.deepEqual(await nextEvent(a.socket, 'HIPASS'), { ...move, sender: b.request.gsn });
+    const closed = Promise.all([a, b].map(c => nextEvent(c.socket, 'LEAVE_ROOM')));
+    const states = [[], []];
+    [a, b].forEach((c, i) => c.socket.on('HISYNC', data => states[i].push(data)));
+    for (const idx of [1, 4, 7]) {
+      const fire = { roomid, tag: 'FIRE', gsn: a.request.gsn, idx, wID: 0,
+        cPos: { x: 17, y: 0, z: 0 }, dPos: { x: 18, y: 0, z: 0 } };
+      a.socket.emit('HIPASS', fire);
+      assert.deepEqual(await nextEvent(b.socket, 'HIPASS'), { ...fire, sender: a.request.gsn });
+      for (let i = 0; i < 3; i++) {
+        a.socket.emit('HISYNC', { roomid, tag: 'HIT', gsn: b.request.gsn, idx: idx + i, wID: 0 });
+      }
+    }
+    const [winner, runnerUp] = await closed;
+    checkRoyaleReceipt(winner, roomid, 'last_survivor', 1, 1);
+    checkRoyaleReceipt(runnerUp, roomid, 'last_survivor', 2, 0);
+    assert.deepEqual(states[0], states[1]);
+    assert.deepEqual(states[0].filter(e => e.tag === 'LIFE').map(e => e.hp), [1150, 1000, 850, 700, 550, 400, 250, 100, 0]);
+    assert.deepEqual(states[0].filter(e => e.tag === 'DROP_POTION'), [{ roomid, tag: 'DROP_POTION', objID: 101, x: 18, y: 0 }]);
+    assert.deepEqual(states[0].at(-1), { roomid, tag: 'ELIMINATED', gsn: b.request.gsn, rank: 2, remaining: 1 });
+    error(await app.post(authenticated(a.login, 'game_entryfee', forged)), '4003');
+    const after = await lobby();
+    assert.equal(Number(after.jewel), Number(before.jewel) + 1);
+    assert.equal(after.trophy_sum, winner.reward.trophy);
+    assert.equal(after.exp, winner.reward.accExp);
+    assert.equal(after.win_sum, '1');
+    const achievements = success(await app.post(authenticated(a.login, 'achievement_list'))).list;
+    for (const id of ['20400001', '20610001', '20620001', '20910001']) {
+      assert.equal(achievements.find(row => row.id === id)?.progressCnt, '1', id);
+    }
+    assert.equal(success(await app.post(authenticated(a.login, 'ranking_weekly'))).my_score, winner.reward.trophy);
+    assert.equal(success(await app.post(authenticated(b.login, 'check_lobby'))).user_info.jewel, before.jewel);
+  });
+
+test('Battle Royale poison ends a duel on both clients without crediting a kill', { timeout: 5000 }, async t => {
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '2',
+  }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'Center', 3);
+  const b = await matchClient(app, 'Edge', 3);
+  const matched = nextEvent(a.socket, 'MATCH_INFO');
+  for (const c of [a, b]) c.socket.emit('MATCH_REQUEST', c.request);
+  const room = await matched;
+  const { roomid } = room;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const startMs = await startRoyaleRoom(room, [a, b]);
+  t.mock.timers.setTime(startMs + 1000);
+  for (const [sender, peer, x] of [[a, b, 0], [b, a, 19]]) {
+    sender.socket.emit('HIPASS', { roomid, tag: 'MOVE', gsn: sender.request.gsn, cPos: { x, y: 0, z: 1000 } });
+    await nextEvent(peer.socket, 'HIPASS');
+  }
+  const events = [[], []];
+  [a, b].forEach((c, i) => c.socket.on('HISYNC', data => events[i].push(data)));
+  const warning = nextEvent(a.socket, 'HISYNC');
+  t.mock.timers.setTime(startMs + 14375);
+  assert.deepEqual(await warning, { roomid, tag: 'POISON', gsn: b.request.gsn, exposed: true });
+  const first = nextEvent(a.socket, 'HISYNC');
+  t.mock.timers.setTime(startMs + 16376);
+  assert.deepEqual(await first, { roomid, tag: 'LIFE', gsn: b.request.gsn, hp: 500, cause: 'poison' });
+  const closed = Promise.all([a, b].map(c => nextEvent(c.socket, 'LEAVE_ROOM')));
+  t.mock.timers.setTime(startMs + 18376);
+  for (const [i, event] of (await closed).entries()) checkRoyaleReceipt(event, roomid, 'last_survivor', i + 1, 0);
+  assert.deepEqual(events[0], events[1]);
+  assert.deepEqual(events[0].map(e => e.tag), ['POISON', 'LIFE', 'LIFE', 'DROP_POTION', 'ELIMINATED']);
+  assert.deepEqual(events[0][2], { roomid, tag: 'LIFE', gsn: b.request.gsn, hp: 0, cause: 'poison' });
+});
+
+test('Battle Royale duel reserves only two humans and releases both slots on disconnect',
+  { timeout: 5000 }, async t => {
+    const app = await start(':memory:', developmentOptions({
+      MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '2',
+    }));
+    t.after(() => app.close());
+    const config = await (await fetch(`${app.baseUrl}/mph_config.json`)).json();
+    assert.deepEqual(config.multiplayer_modes, [1, 3]);
+    const a = await matchClient(app, 'SoloA', 3);
+    const b = await matchClient(app, 'SoloB', 3);
+    a.socket.emit('MATCH_REQUEST', a.request);
+    assert.equal((await nextEvent(a.socket, 'MATCH_WAITING')).capacity, 2);
+    const matched = nextEvent(a.socket, 'MATCH_INFO');
+    b.socket.emit('MATCH_REQUEST', b.request);
+    const room = await matched;
+    assert.deepEqual(room.userlist.map(p => p.gsn), [a.request.gsn, b.request.gsn]);
+    const released = Promise.all([a, b].map(c => nextEvent(c.socket, 'MATCH_CANCEL')));
+    a.socket.emit('MATCH_CANCEL', {});
+    for (const event of await released) assert.deepEqual(event, { reason: 'cancelled', roomid: room.roomid });
+    const rematch = nextEvent(a.socket, 'MATCH_INFO');
+    a.socket.emit('MATCH_REQUEST', a.request);
+    b.socket.emit('MATCH_REQUEST', b.request);
+    const active = await rematch;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const startMs = await startRoyaleRoom(active, [a, b]);
+    t.mock.timers.setTime(startMs + 5000);
+    const cancelled = nextEvent(a.socket, 'LEAVE_ROOM');
+    b.socket.disconnect();
+    assert.deepEqual(await cancelled, { roomid: active.roomid, reason: 'peer_disconnected' });
+    for (const client of [a, b]) {
+      const user = success(await app.post(authenticated(client.login, 'check_lobby'))).user_info;
+      assert.equal(user.jewel, String(table('Common')[0].TutoReward_Jewel));
+      assert.equal(user.exp, '0');
+    }
+    a.socket.emit('MATCH_REQUEST', a.request);
+    assert.equal((await nextEvent(a.socket, 'MATCH_WAITING')).count, 1);
+  });
+
+test('Battle Royale rechecks funds at readiness and rolls back every debit if one guest cannot pay',
+  { timeout: 5000 }, async t => {
+    const app = await paidRoyaleDuel(t);
+    const a = await matchClient(app, 'ReadyA', 3);
+    const b = await matchClient(app, 'ReadyB', 3);
+    const match = nextEvent(a.socket, 'MATCH_INFO');
+    a.socket.emit('MATCH_REQUEST', a.request);
+    await nextEvent(a.socket, 'MATCH_WAITING');
+    b.socket.emit('MATCH_REQUEST', b.request);
+    const { roomid, map_idx } = await match;
+    for (let i = 0; i < table('Common')[0].TutoReward_Jewel; i++) {
+      success(await app.post(authenticated(b.login, 'game_entryfee', battleFields(3))));
+    }
+    const cancelled = Promise.all([a, b].map(c => nextEvent(c.socket, 'MATCH_CANCEL')));
+    for (const c of [a, b]) c.socket.emit('JOIN_ROOM', { ...c.request, roomid, map_idx });
+    for (const event of await cancelled) assert.equal(event.reason, 'registration_failed');
+    assert.equal(success(await app.post(authenticated(a.login, 'check_lobby'))).user_info.jewel, '5');
+    b.socket.emit('MATCH_REQUEST', b.request);
+    assert.equal((await nextEvent(b.socket, 'MATCH_ERROR')).code, '4003');
+  });
+
+test('Battle Royale refunds both entries and rolls back the first reward if the second payout fails',
+  { timeout: 5000 }, async t => {
+    const app = await paidRoyaleDuel(t);
+    const clients = [await matchClient(app, 'RefundA', 3), await matchClient(app, 'RefundB', 3)];
+    const lobby = c => app.post(authenticated(c.login, 'check_lobby')).then(success);
+    const before = await Promise.all(clients.map(lobby));
+    const match = nextEvent(clients[0].socket, 'MATCH_INFO');
+    for (const c of clients) c.socket.emit('MATCH_REQUEST', c.request);
+    const room = await match;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const startMs = await startRoyaleRoom(room, clients);
+    let rolls = 0;
+    const randomInt = crypto.randomInt;
+    t.mock.method(crypto, 'randomInt', (...args) => {
+      if (args[0] === 10000 && ++rolls === 2) throw new Error('Simulated second BR reward failure');
+      return randomInt(...args);
+    });
+    const closed = Promise.all(clients.map(c => nextEvent(c.socket, 'LEAVE_ROOM')));
+    t.mock.timers.setTime(startMs + 150000);
+    for (const event of await closed) assert.deepEqual(event, { roomid: room.roomid, reason: 'settlement_failed' });
+    assert.equal(rolls, 2);
+    assert.deepEqual(await Promise.all(clients.map(lobby)), before);
+  });
+
+test('Battle Royale transfers five bots and two departed heroes without resetting combat', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '3',
+  }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'Master', 3);
+  const b = await matchClient(app, 'Next', 3);
+  const c = await matchClient(app, 'Last', 3);
+  const clients = [a, b, c];
+  const matched = nextEvent(a.socket, 'MATCH_INFO');
+  for (const client of clients) {
+    client.socket.emit('MATCH_REQUEST', client.request);
+    if (client !== c) await nextEvent(client.socket, 'MATCH_WAITING');
+  }
+  const room = await matched;
+  const { roomid } = room;
+  const [owner, next, last] = clients.map(client => client.request.gsn);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const startMs = await startRoyaleRoom(room, clients);
+  t.mock.timers.setTime(startMs + 5000);
+  const cPos = { x: 4, y: 0, z: 1000 };
+  const move = { roomid, tag: 'MOVE', gsn: 'bot-3', cPos };
+  b.socket.emit('HIPASS', move);
+  await nextEvent(b.socket, 'HIPASS_ERROR');
+  a.socket.emit('HIPASS', { ...move, gsn: last });
+  await nextEvent(a.socket, 'HIPASS_ERROR');
+  a.socket.emit('HIPASS', move);
+  assert.deepEqual(await nextEvent(c.socket, 'HIPASS'), { ...move, sender: owner });
+  const fire = { roomid, tag: 'FIRE', gsn: owner, cPos: { ...cPos, z: 0 }, dPos: cPos, wID: 0, idx: 1 };
+  a.socket.emit('HIPASS', fire);
+  await nextEvent(b.socket, 'HIPASS');
+  const hit = { roomid, tag: 'HIT', actor: owner, gsn: move.gsn, wID: 0, idx: 1 };
+  const damageUpdates = Promise.all([b, c].map(client => nextEvent(client.socket, 'HISYNC')));
+  a.socket.emit('HISYNC', hit);
+  const [damaged, peerDamage] = await damageUpdates;
+  assert.deepEqual(peerDamage, damaged);
+  assert.equal(damaged.tag, 'LIFE');
+  const transfer = Promise.all([b, c].map(client => nextEvent(client.socket, 'HISYNC')));
+  a.socket.disconnect();
+  const [handoff, other] = await transfer;
+  assert.deepEqual(handoff, other);
+  assert.equal(handoff.tag, 'BOT_TAKEOVER');
+  assert.equal(handoff.master, next);
+  assert.equal(handoff.actors.length, 6);
+  assert.deepEqual(handoff.actors[0], { gsn: owner, idx: 3, x: 4, y: 0 });
+  assert.deepEqual(handoff.actors[1], { gsn: 'bot-3', idx: 0, x: 4, y: 0 });
+  b.socket.emit('HIPASS', fire);
+  await nextEvent(b.socket, 'HIPASS_ERROR');
+  b.socket.emit('HIPASS', { ...fire, idx: 4 });
+  assert.equal((await nextEvent(c.socket, 'HIPASS')).sender, next);
+  c.socket.emit('HISYNC', { ...hit, idx: 4 });
+  await nextEvent(c.socket, 'HISYNC_ERROR');
+  b.socket.emit('HISYNC', { ...hit, idx: 4 });
+  assert.equal((await nextEvent(c.socket, 'HISYNC')).hp, damaged.hp - 150);
+  const finalTransfer = nextEvent(c.socket, 'HISYNC');
+  b.socket.emit('LEAVE_ROOM', { roomid });
+  assert.equal((await nextEvent(b.socket, 'LEAVE_ROOM')).reason, 'left');
+  const final = await finalTransfer;
+  assert.equal(final.master, last);
+  assert.equal(final.actors.length, 7);
+  assert.equal(final.actors[0].idx, 6);
+  assert.equal(final.actors[1].gsn, next);
+  c.socket.emit('HIPASS', { ...fire, idx: 7 });
+  c.socket.emit('HISYNC', { ...hit, idx: 7 });
+  assert.equal((await nextEvent(c.socket, 'HISYNC')).hp, damaged.hp - 300);
+  b.socket.emit('MATCH_REQUEST', b.request);
+  assert.equal((await nextEvent(b.socket, 'MATCH_WAITING')).count, 1);
+  const finished = nextEvent(c.socket, 'LEAVE_ROOM');
+  t.mock.timers.setTime(startMs + 150000);
+  checkRoyaleReceipt(await finished, roomid, 'timeout', 8, 0);
+  for (const client of [a, b]) {
+    const user = success(await app.post(authenticated(client.login, 'check_lobby'))).user_info;
+    assert.equal(user.jewel, '4');
+    assert.equal(user.exp, '0');
+  }
+});
+
+test('Battle Royale pays an eliminated host immediately and transfers only existing bots while survivors continue', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '3',
+  }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'WatchA', 3);
+  const b = await matchClient(app, 'WatchB', 3);
+  const c = await matchClient(app, 'WatchC', 3);
+  const clients = [a, b, c];
+  const matched = nextEvent(a.socket, 'MATCH_INFO');
+  for (const client of clients) {
+    client.socket.emit('MATCH_REQUEST', client.request);
+    if (client !== c) await nextEvent(client.socket, 'MATCH_WAITING');
+  }
+  const room = await matched;
+  const { roomid } = room;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const startMs = await startRoyaleRoom(room, clients);
+  t.mock.timers.setTime(startMs + 5000);
+  const move = { roomid, tag: 'MOVE', gsn: a.request.gsn, cPos: { x: 1, y: 0, z: 1000 } };
+  a.socket.emit('HIPASS', move);
+  await nextEvent(b.socket, 'HIPASS');
+  const receipt = nextEvent(a.socket, 'LEAVE_ROOM');
+  const transfers = Promise.all([b, c].map(({ socket }) => new Promise(resolve => {
+    function onState(event) {
+      if (event.tag !== 'MASTER_CHANGED') return;
+      socket.off('HISYNC', onState);
+      resolve(event);
+    }
+    socket.on('HISYNC', onState);
+  })));
+  for (const idx of [1, 4, 7]) {
+    b.socket.emit('HIPASS', { roomid, tag: 'FIRE', gsn: b.request.gsn, idx, wID: 0,
+      cPos: { x: 0, y: 0, z: 0 }, dPos: move.cPos });
+    for (let i = 0; i < 3; i++) b.socket.emit('HISYNC', { roomid, tag: 'HIT', gsn: move.gsn, idx: idx + i, wID: 0 });
+  }
+  checkRoyaleReceipt(await receipt, roomid, 'eliminated', 8, 0);
+  const lobby = async () => success(await app.post(authenticated(a.login, 'check_lobby')));
+  const paid = await lobby();
+  assert.equal(paid.user_info.exp, '1');
+  assert.equal(paid.user_info.jewel, '4');
+  for (const event of await transfers) {
+    assert.equal(event.master, b.request.gsn);
+    assert.deepEqual(event.actors.map(actor => actor.gsn), room.userlist.slice(3).map(p => p.gsn));
+  }
+  const botMove = { ...move, gsn: 'bot-3' };
+  a.socket.emit('HIPASS', botMove);
+  await nextEvent(a.socket, 'HIPASS_ERROR');
+  a.socket.emit('MATCH_REQUEST', a.request);
+  assert.equal((await nextEvent(a.socket, 'MATCH_WAITING')).count, 1);
+  b.socket.emit('HIPASS', move);
+  await nextEvent(b.socket, 'HIPASS_ERROR');
+  b.socket.emit('HIPASS', botMove);
+  assert.deepEqual(await nextEvent(c.socket, 'HIPASS'), { ...botMove, sender: b.request.gsn });
+  const finished = Promise.all([b, c].map(client => nextEvent(client.socket, 'LEAVE_ROOM')));
+  t.mock.timers.setTime(startMs + 150000);
+  const [killer, survivor] = await finished;
+  checkRoyaleReceipt(killer, roomid, 'timeout', 7, 1);
+  checkRoyaleReceipt(survivor, roomid, 'timeout', 7, 0);
+  assert.deepEqual(await lobby(), paid);
+});
+
+test('Battle Royale pays the last human on poison elimination without waiting for bots', { timeout: 5000 }, async t => {
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '1',
+  }));
+  t.after(() => app.close());
+  const client = await matchClient(app, 'SoloEdge', 3);
+  const { socket, request } = client;
+  socket.emit('MATCH_REQUEST', request);
+  const room = await nextEvent(socket, 'MATCH_INFO');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const startMs = await startRoyaleRoom(room, [client]);
+  t.mock.timers.setTime(startMs + 1000);
+  for (const { gsn } of room.userlist) {
+    socket.emit('HIPASS', { roomid: room.roomid, tag: 'MOVE', gsn,
+      cPos: { x: gsn === request.gsn ? 19 : 0, y: 0, z: 1000 } });
+  }
+  socket.emit('JOIN_ROOM', { ...request, roomid: room.roomid, map_idx: room.map_idx });
+  await nextEvent(socket, 'JOIN_ROOM');
+  const paid = nextEvent(socket, 'LEAVE_ROOM');
+  t.mock.timers.setTime(startMs + 19100);
+  checkRoyaleReceipt(await paid, room.roomid, 'eliminated', 8, 0);
+  socket.emit('MATCH_REQUEST', request);
+  const rematch = await nextEvent(socket, 'MATCH_INFO');
+  assert.notEqual(rematch.roomid, room.roomid);
+  const nextStart = await startRoyaleRoom(rematch, [client]);
+  t.mock.timers.setTime(nextStart + 1000);
+  socket.emit('LEAVE_ROOM', { roomid: rematch.roomid });
+  assert.deepEqual(await nextEvent(socket, 'LEAVE_ROOM'), { roomid: rematch.roomid, reason: 'left' });
+  const user = success(await app.post(authenticated(client.login, 'check_lobby'))).user_info;
+  assert.equal(user.jewel, '3');
+  assert.equal(user.exp, '1');
+});
+
+test('Battle Royale timeout fills seven bot profiles except in strict duels', { timeout: 15000 }, async t => {
+  await Promise.all(['2', '8'].map(async limit => {
+    const app = await start(':memory:', developmentOptions({
+      MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYERS: limit,
+    }));
+    t.after(() => app.close());
+    const { socket, request } = await matchClient(app, 'SoloGuest', 3);
+    socket.emit('MATCH_REQUEST', request);
+    assert.deepEqual(await nextEvent(socket, 'MATCH_WAITING'), { count: 1, capacity: Number(limit), timeout: 10 });
+    if (limit === '2') {
+      assert.deepEqual(await nextEvent(socket, 'MATCH_TIMEOUT'), {});
+      return;
+    }
+    const room = await nextEvent(socket, 'MATCH_INFO');
+    const { userlist } = room;
+    assert.equal(userlist.length, 8);
+    assert.equal(userlist[0].gsn, request.gsn);
+    assert.ok(userlist.slice(1).every((player, i) => player.gsn === `bot-${i + 1}`));
+    assert.equal(new Set(userlist.map(p => p.char_id)).size, 8);
+    checkBotNames(userlist);
+    await startRoyaleRoom(room, [{ socket, request }]);
+    socket.emit('LEAVE_ROOM', { roomid: room.roomid });
+    await nextEvent(socket, 'LEAVE_ROOM');
+  }));
+});
+
+test('Dev Socket.IO isolates Defense reservations from Team Jam and prevents cross-mode joins', {
+  timeout: 10000,
+}, async (t) => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '2' }));
+  t.after(() => app.close());
+  const jam = await matchClient(app, 'JamOne', 1);
+  const defense = await matchClient(app, 'TowerOne', 2);
+  const peer = await matchClient(app, 'TowerTwo', 2);
+  for (const { socket, request } of [jam, defense]) {
+    socket.emit('MATCH_REQUEST', request);
+    assert.equal((await nextEvent(socket, 'MATCH_WAITING')).count, 1);
+  }
+  defense.socket.emit('MATCH_REQUEST', { ...defense.request, channelno: 1 });
+  assert.equal((await nextEvent(defense.socket, 'MATCH_ERROR')).code, '4003');
+  const matches = Promise.all([defense, peer].map(({ socket }) => nextEvent(socket, 'MATCH_INFO')));
+  peer.socket.emit('MATCH_REQUEST', peer.request);
+  const [room, other] = await matches;
+  assert.deepEqual(room, other);
+  assert.equal(room.channelno, 2);
+  assert.ok([0, 1, 2].includes(room.map_idx));
+  assert.deepEqual(room.userlist.map((p) => p.gsn),
+    [defense.request.gsn, peer.request.gsn]);
+  for (const channelno of [1, 2]) {
+    defense.socket.emit('JOIN_ROOM', {
+      roomid: room.roomid, map_idx: room.map_idx, gsn: defense.request.gsn, channelno,
+    });
+    assert.equal((await nextEvent(defense.socket, 'MATCH_ERROR')).code, '4003');
+  }
+  const cancelled = nextEvent(peer.socket, 'MATCH_CANCEL');
+  defense.socket.emit('MATCH_CANCEL', {});
+  assert.deepEqual(await cancelled, { roomid: room.roomid, reason: 'cancelled' });
+  peer.socket.emit('MATCH_REQUEST', { ...peer.request, channelno: 1 });
+  const rematch = await nextEvent(jam.socket, 'MATCH_INFO');
+  assert.equal(rematch.channelno, 1);
+  assert.notEqual(rematch.roomid, room.roomid);
+  assert.deepEqual(rematch.userlist.slice(0, 2).map((p) => p.gsn), [jam.request.gsn, peer.request.gsn]);
+});
+
+async function defenseRoom(t, capacity = 2) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: 'true', MAX_REAL_PLAYER: String(capacity),
+  }));
+  t.after(() => app.close());
+  const config = await (await fetch(`${app.baseUrl}/mph_config.json`)).json();
+  assert.deepEqual(config.multiplayer_modes, [1, 2]);
+  assert.equal(config.allow_bot_fill, capacity !== 2);
+  const first = await battleGuest(app);
+  const second = await app.post(guest());
+  success(await app.post(authenticated(second, 'user_nickupdate', { nickname: 'SecondHero' })));
+  const a = loginSocket(app, first.data);
+  const b = loginSocket(app, second.data);
+  await Promise.all([nextEvent(a, 'LOGIN'), nextEvent(b, 'LOGIN')]);
+  const request = { channelno: 2, char_selection: 201001, gsn: first.data.gsn };
+  a.emit('MATCH_REQUEST', request);
+  await nextEvent(a, 'MATCH_WAITING');
+  b.emit('MATCH_REQUEST', { ...request, gsn: second.data.gsn });
+  const { roomid, map_idx, userlist } = await nextEvent(a, 'MATCH_INFO');
+  const join = { roomid, map_idx, channelno: 2, gsn: first.data.gsn };
+  if (capacity === 2) assert.deepEqual(userlist.map(p => p.gsn), [first.data.gsn, second.data.gsn]);
+  const events = [];
+  a.on('MATCH_READY', () => events.push('ready'));
+  a.on('START', () => events.push('start'));
+  a.emit('JOIN_ROOM', { ...join, map_idx: (map_idx + 1) % 3 });
+  assert.equal((await nextEvent(a, 'MATCH_ERROR')).code, '4003');
+  for (let i = 0; i < 2; i++) {
+    a.emit('JOIN_ROOM', join);
+    assert.equal((await nextEvent(a, 'JOIN_ROOM')).ready, 1);
+  }
+  assert.deepEqual(events, []);
+  const ready = Promise.all([nextEvent(a, 'START'), nextEvent(b, 'START')]);
+  b.emit('JOIN_ROOM', { ...join, gsn: second.data.gsn });
+  const [match, other] = await ready;
+  assert.deepEqual(match, other);
+  assert.equal(match.roomid, roomid);
+  assert.equal(match.map_idx, map_idx);
+  assert.equal(match.channelno, 2);
+  assert.deepEqual(match.userlist, userlist.map((p) => p.gsn));
+  assert.equal(match.play_seconds, table('BattleMode').find((mode) => mode.ModeID === 2).PlayTime);
+  a.emit('JOIN_ROOM', join);
+  assert.equal((await nextEvent(a, 'JOIN_ROOM')).ready, 2);
+  const startMs = Number(match.start_ms);
+  return { app, a, b, first, second, roomid, match, startMs, events };
+}
+
+test('Dev Socket.IO Defense starts once, synchronizes combat and respawn, and settles a draw', {
+  timeout: 10000,
+}, async (t) => {
+  const { a, b, first, second, roomid, match, startMs, events } = await defenseRoom(t);
+  const move = { roomid, tag: 'MOVE', gsn: second.data.gsn, cPos: { x: 1, y: 0, z: 1000 } };
+  b.emit('HIPASS', move);
+  await nextEvent(b, 'HIPASS_ERROR');
+  t.mock.timers.setTime(startMs + 5000);
+  b.emit('HIPASS', move);
+  assert.deepEqual(await nextEvent(a, 'HIPASS'), { ...move, sender: second.data.gsn });
+  const states = [[], []];
+  [a, b].forEach((socket, i) => socket.on('HISYNC', (event) => states[i].push(event)));
+  const drops = Promise.all([a, b].map((socket) => new Promise((resolve) => {
+    function onDrop(event) {
+      if (event.tag !== 'DROP_POTION') return;
+      socket.off('HISYNC', onDrop);
+      resolve(event);
+    }
+    socket.on('HISYNC', onDrop);
+  })));
+  for (const idx of [1, 4, 7]) {
+    const fire = { roomid, gsn: first.data.gsn, tag: 'FIRE', idx, wID: 0,
+      cPos: { x: 0, y: 0, z: 0 }, dPos: { x: 1, y: 0, z: 0 } };
+    a.emit('HIPASS', fire);
+    assert.deepEqual(await nextEvent(b, 'HIPASS'), { ...fire, sender: first.data.gsn });
+    for (let i = 0; i < 3; i++) {
+      const life = Promise.all([nextEvent(a, 'HISYNC'), nextEvent(b, 'HISYNC')]);
+      a.emit('HISYNC', { roomid, tag: 'HIT', gsn: second.data.gsn, idx: idx + i, wID: 0 });
+      const [left, right] = await life;
+      assert.deepEqual(left, right);
+      assert.equal(left.tag, 'LIFE');
+      assert.equal(left.hp, Math.max(0, 1300 - 150 * (idx + i)));
+    }
+  }
+  const [drop, copy] = await drops;
+  assert.deepEqual(drop, copy);
+  assert.ok(drop.objID > 100);
+  assert.equal(drop.x, move.cPos.x);
+  assert.equal(drop.y, move.cPos.y);
+  t.mock.timers.setTime(startMs + 5199);
+  a.emit('HIPASS', { ...move, gsn: first.data.gsn, cPos: { x: -4, y: 0, z: 1000 } });
+  await nextEvent(b, 'HIPASS');
+  assert.equal(states[0].at(-1).tag, 'DROP_POTION');
+  t.mock.timers.setTime(startMs + 5200);
+  a.emit('HIPASS', { ...move, gsn: first.data.gsn });
+  const pickups = await Promise.all([nextEvent(a, 'HISYNC'), nextEvent(b, 'HISYNC')]);
+  for (const event of pickups) {
+    assert.deepEqual(event, { roomid, tag: 'POTION', objID: drop.objID, gsn: first.data.gsn, cCnt: 1 });
+  }
+  t.mock.timers.setTime(startMs + 9999);
+  b.emit('HIPASS', move);
+  await nextEvent(b, 'HIPASS_ERROR');
+  const revived = Promise.all([nextEvent(a, 'HISYNC'), nextEvent(b, 'HISYNC')]);
+  t.mock.timers.setTime(startMs + 10000);
+  for (const event of await revived) {
+    assert.deepEqual(event, { tag: 'RESPAWN', roomid, gsn: second.data.gsn, spawn: 1 });
+  }
+  b.emit('HIPASS', move);
+  await nextEvent(a, 'HIPASS');
+  const closed = Promise.all([nextEvent(a, 'LEAVE_ROOM'), nextEvent(b, 'LEAVE_ROOM')]);
+  t.mock.timers.setTime(startMs + match.play_seconds * 1000);
+  for (const [i, { reward, ...event }] of (await closed).entries()) {
+    assert.deepEqual(event, {
+      roomid, reason: 'finished', scoreA: match.tower_hp, scoreB: match.tower_hp, win: 3, mvp: first.data.gsn,
+    });
+    assert.deepEqual([reward.winGold, reward.mvpGold, reward.trophy], ['4', i === 0 ? '3' : '0', '0']);
+  }
+  assert.deepEqual(states[0], states[1]);
+  assert.equal(states[0].filter((event) => event.tag === 'DROP_POTION').length, 1);
+  assert.equal(states[0].filter((event) => event.tag === 'POTION').length, 1);
+  assert.deepEqual(events, ['start']);
+});
+
+async function checkBoxPickup(t, { a, b, first, second, roomid, match, startMs }) {
+  const clock = (ms) => t.mock.timers.setTime(startMs + ms);
+  // Use an inner BR box so the second poison wave does not suppress its respawn.
+  const objID = match.channelno === 3 ? 12 : 1;
+  const positions = match.channelno === 3 ? [[3.5, 3.5], [3.5, 3.5], [5.5, 0]]
+    : [[7.7, -5.4], [9, -1.5], [2.8, -8.4]];
+  const [x, y] = positions[match.map_idx];
+  const cPos = { x, y, z: 0 };
+  const fire = { roomid, tag: 'FIRE', gsn: first.data.gsn, cPos, dPos: cPos, wID: 0 };
+  const hit = { roomid, tag: 'HIT', gsn: `box-${objID}`, wID: 0 };
+  const both = () => Promise.all([a, b].map(socket => new Promise(resolve => {
+    function receive(event) {
+      if (event.tag === 'BOX_HIDE') return;
+      socket.off('HISYNC', receive);
+      resolve(event);
+    }
+    socket.on('HISYNC', receive);
+  })));
+  const updates = [];
+  a.on('HISYNC', (event) => updates.push(event.tag));
+  clock(5000);
+  b.emit('HIPASS', { roomid, tag: 'MOVE', gsn: second.data.gsn, cPos });
+  await nextEvent(a, 'HIPASS');
+  for (let idx = 1; idx <= 10; idx++) {
+    if (idx % 3 === 1) {
+      a.emit('HIPASS', { ...fire, idx });
+      await nextEvent(b, 'HIPASS');
+    }
+    const state = both();
+    a.emit('HISYNC', { ...hit, idx });
+    for (const event of await state) {
+      assert.deepEqual(event, { roomid, tag: 'BOX_HP', objID, hp: Math.max(0, 1400 - idx * 150) });
+    }
+  }
+  clock(5499);
+  a.emit('HISYNC', { ...hit, idx: 11 });
+  await nextEvent(a, 'HISYNC_ERROR');
+  assert.equal(updates.length, 10);
+  const pickup = both();
+  clock(5500);
+  for (const event of await pickup) {
+    assert.deepEqual(event, { roomid, tag: 'POTION', objID, gsn: first.data.gsn, cCnt: 1 });
+  }
+  b.emit('HIPASS', { ...fire, gsn: second.data.gsn, idx: 1 });
+  await nextEvent(a, 'HIPASS');
+  const health = both();
+  b.emit('HISYNC', { ...hit, gsn: first.data.gsn, idx: 1 });
+  for (const event of await health) assert.equal(event.hp, 1350);
+  const recovered = both();
+  clock(30499);
+  for (const event of await recovered) assert.equal(event.hp, 1500);
+  assert.equal(updates.filter((tag) => tag === 'POTION').length, 1);
+  const restored = both();
+  clock(30500);
+  for (const event of await restored) assert.deepEqual(event, { roomid, tag: 'BOX_RESPAWN', objID });
+  a.emit('HIPASS', { ...fire, idx: 13 });
+  await nextEvent(b, 'HIPASS');
+  const fresh = both();
+  a.emit('HISYNC', { ...hit, idx: 13 });
+  for (const event of await fresh) assert.equal(event.hp, 1250);
+  const finished = nextEvent(a, 'LEAVE_ROOM');
+  clock(match.play_seconds * 1000);
+  return finished;
+}
+
+test('Battle Royale shares box damage, awards one pickup to competing heroes and restores the box', {
+  timeout: 10000,
+}, async t => {
+  const app = await paidRoyaleDuel(t);
+  const first = await matchClient(app, 'PotionA', 3);
+  const second = await matchClient(app, 'PotionB', 3);
+  first.socket.emit('MATCH_REQUEST', first.request);
+  await nextEvent(first.socket, 'MATCH_WAITING');
+  const matched = nextEvent(first.socket, 'MATCH_INFO');
+  second.socket.emit('MATCH_REQUEST', second.request);
+  const room = await matched;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const startMs = await startRoyaleRoom(room, [first, second]);
+  const result = await checkBoxPickup(t, {
+    a: first.socket, b: second.socket, first: first.login, second: second.login,
+    roomid: room.roomid, match: { ...room, play_seconds: 150 }, startMs,
+  });
+  checkRoyaleReceipt(result, room.roomid, 'timeout', 2, 0);
+  for (const player of [first, second]) {
+    const achievements = success(await app.post(authenticated(player.login, 'achievement_list'))).list;
+    assert.equal(achievements.find(row => row.id === '20600001').progressCnt, player === first ? '1' : '0');
+  }
+});
+
+test('Dev Defense shares box HP, awards one potion and restores the box 25 seconds after pickup', {
+  timeout: 10000,
+}, async (t) => {
+  const room = await defenseRoom(t);
+  const { app, first } = room;
+  assert.equal((await checkBoxPickup(t, room)).reason, 'finished');
+  const achievements = success(await app.post(authenticated(first, 'achievement_list'))).list;
+  assert.equal(achievements.find(row => row.id === '20600001').progressCnt, '1');
+});
+
+test('Dev Defense 1v1 closes on disconnect without takeover or rewards', { timeout: 5000 }, async (t) => {
+  const { app, a, b, first, second, roomid, startMs } = await defenseRoom(t);
+  const lobby = async login => success(await app.post(authenticated(login, 'check_lobby'))).user_info;
+  const before = await Promise.all([lobby(first), lobby(second)]);
+  t.mock.timers.setTime(startMs + 5000);
+  const closed = nextEvent(a, 'LEAVE_ROOM');
+  b.disconnect();
+  assert.deepEqual(await closed, { roomid, reason: 'peer_disconnected' });
+  assert.deepEqual(await Promise.all([lobby(first), lobby(second)]), before);
+});
+
+test('Dev Defense transfers active bots and turrets to the surviving player without resetting combat', {
+  timeout: 15000,
+}, async (t) => {
+  const { a, b, first, second, roomid, match, startMs } = await defenseRoom(t, 6);
+  t.mock.timers.setTime(startMs + 5000);
+  const cPos = { x: 4, y: -11, z: 0 };
+  const bot = match.userlist[2];
+  const move = { tag: 'MOVE', roomid, gsn: bot, cPos };
+  b.emit('HIPASS', move);
+  await nextEvent(b, 'HIPASS_ERROR');
+  a.emit('HIPASS', move);
+  assert.deepEqual(await nextEvent(b, 'HIPASS'), { ...move, sender: first.data.gsn });
+  b.emit('HIPASS', { ...move, gsn: second.data.gsn });
+  await nextEvent(a, 'HIPASS');
+  const fire = { tag: 'FIRE', roomid, gsn: first.data.gsn, cPos, dPos: cPos, wID: 0, idx: 1 };
+  a.emit('HIPASS', fire);
+  await nextEvent(b, 'HIPASS');
+  const hit = { tag: 'HIT', roomid, gsn: second.data.gsn, idx: 1, wID: 0 };
+  a.emit('HISYNC', hit);
+  assert.equal((await nextEvent(b, 'HISYNC')).hp, 1150);
+  const origin = [{ x: 5, y: -13 }, { x: 4, y: -12 }, { x: 5, y: -12 }][match.map_idx];
+  const turret = { ...fire, gsn: 'TurretAi_00', cPos: { ...origin, z: 0 } };
+  a.emit('HIPASS', turret);
+  await nextEvent(b, 'HIPASS');
+  const transfer = nextEvent(b, 'HISYNC');
+  a.disconnect();
+  const event = await transfer;
+  assert.equal(event.tag, 'BOT_TAKEOVER');
+  assert.equal(event.master, second.data.gsn);
+  assert.deepEqual(event.actors.map((p) => p.gsn), [first.data.gsn, ...match.userlist.slice(2)]);
+  assert.equal(event.actors[0].idx, 3);
+  assert.equal(event.turrets.length, 8);
+  assert.deepEqual(event.turrets[0], { gsn: turret.gsn, idx: 1 });
+  t.mock.timers.setTime(startMs + 7000);
+  b.emit('HIPASS', { ...fire, idx: 4 });
+  b.emit('HISYNC', { ...hit, actor: first.data.gsn, idx: 4 });
+  assert.equal((await nextEvent(b, 'HISYNC')).hp, 1000);
+  b.emit('HIPASS', { ...turret, idx: 2 });
+  b.emit('HISYNC', { ...hit, actor: turret.gsn, idx: 2 });
+  assert.equal((await nextEvent(b, 'HISYNC')).hp, 400);
+});
+
+test('Dev Defense synchronizes turret fire, destruction and the final tower hit for both teams', {
+  timeout: 10000,
+}, async (t) => {
+  const { app, a, b, second, roomid, match, startMs } = await defenseRoom(t);
+  const fields = battleFields(2, { room_id: roomid, map_idx: String(match.map_idx) });
+  error(await app.post(authenticated(second, 'game_singleresult', fields)), '4003');
+  t.mock.timers.setTime(startMs + 5000);
+  const gsn = second.data.gsn;
+  const turret = 'TurretAi_00';
+  const cPos = { x: 4, y: -11, z: 0 };
+  const origin = [{ x: 5, y: -13 }, { x: 4, y: -12 }, { x: 5, y: -12 }][match.map_idx];
+  const fire = { tag: 'FIRE', roomid, gsn: turret, cPos: { ...origin, z: 0 }, dPos: cPos, wID: 0, idx: 1 };
+  b.emit('HIPASS', { roomid, gsn, tag: 'MOVE', cPos });
+  await nextEvent(a, 'HIPASS');
+  b.emit('HIPASS', fire);
+  await nextEvent(b, 'HIPASS_ERROR');
+  a.emit('HIPASS', fire);
+  assert.equal((await nextEvent(b, 'HIPASS')).gsn, turret);
+  async function hit(socket, actor, target, idx) {
+    const received = Promise.all([nextEvent(a, 'HISYNC'), nextEvent(b, 'HISYNC')]);
+    socket.emit('HISYNC', { roomid, tag: 'HIT', actor, gsn: target, wID: 0, idx });
+    const [one, two] = await received;
+    assert.deepEqual(one, two);
+    return one;
+  }
+  assert.deepEqual(await hit(a, turret, gsn, 1), { roomid, tag: 'LIFE', gsn, hp: 700, sGsn: turret });
+  async function destroy(target, hp, position) {
+    let last;
+    for (let i = 0; hp > 0; i++) {
+      const idx = (target === turret ? 1 : 22) + i;
+      if (i % 3 === 0) {
+        b.emit('HIPASS', { ...fire, gsn, idx, cPos: position });
+        await nextEvent(a, 'HIPASS');
+      }
+      last = await hit(b, gsn, target, idx);
+      hp = Math.max(0, hp - 150);
+      assert.equal(last.hp, hp);
+    }
+    return last;
+  }
+  assert.equal((await destroy(turret, 3000, cPos)).gsn, turret);
+  t.mock.timers.setTime(startMs + 10000);
+  a.emit('HIPASS', { ...fire, idx: 2 });
+  await nextEvent(a, 'HIPASS_ERROR');
+  const closed = Promise.all([nextEvent(a, 'LEAVE_ROOM'), nextEvent(b, 'LEAVE_ROOM')]);
+  const final = await destroy('tower-0', match.tower_hp, { x: 0, y: -14, z: 0 });
+  assert.deepEqual(final, { roomid, tag: 'TOWER', side: 0, hp: 0, sGsn: gsn });
+  const result = { roomid, reason: 'finished', scoreA: 0, scoreB: match.tower_hp, mvp: gsn };
+  const [{ reward: loss, ...loser }, { reward: win, ...winner }] = await closed;
+  assert.deepEqual([loser, winner], [{ ...result, win: 2 }, { ...result, win: 1 }]);
+  assert.deepEqual([win.winGold, win.mvpGold, win.trophy, win.chestReceive], ['6', '5', '5', '1']);
+  assert.deepEqual([loss.winGold, loss.mvpGold, loss.trophy], ['2', '0', '0']);
+  const lobby = async () => success(await app.post(authenticated(second, 'check_lobby')));
+  const after = await lobby();
+  assert.equal(after.user_info.trophy_sum, '5');
+  assert.equal(after.user_info.exp, win.accExp);
+  assert.equal(after.battle_mode.find(row => row.modeId === '2').bonusGold, '11');
+  const achievements = success(await app.post(authenticated(second, 'achievement_list'))).list;
+  for (const id of ['20300001', '20310001', '20630001']) {
+    assert.equal(achievements.find(row => row.id === id).progressCnt, '1');
+  }
+  error(await app.post(authenticated(second, 'game_singleresult', fields)), '4003');
+  assert.deepEqual(await lobby(), after);
+});
+
+test('Dev Socket.IO starts once after both scene joins, then releases both players on leave', {
+  timeout: 10000,
+}, async (t) => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '2' }));
+  t.after(() => app.close());
+  const first = await battleGuest(app);
+  const second = await app.post(guest());
+  success(await app.post(authenticated(second, 'user_nickupdate', { nickname: 'SecondHero' })));
+  const a = loginSocket(app, first.data);
+  const b = loginSocket(app, second.data);
+  await Promise.all([nextEvent(a, 'LOGIN'), nextEvent(b, 'LOGIN')]);
+  const request = { channelno: 1, char_selection: 201001, gsn: first.data.gsn };
+  a.emit('MATCH_REQUEST', request);
+  await nextEvent(a, 'MATCH_WAITING');
+  b.emit('MATCH_REQUEST', { ...request, gsn: second.data.gsn });
+  const { roomid, map_idx, userlist } = await nextEvent(a, 'MATCH_INFO');
+  const join = { roomid, map_idx, channelno: 1, gsn: first.data.gsn };
+  const starts = [];
+  a.on('START', (event) => starts.push(event));
+  for (const invalid of [{ ...join, roomid: 'old' }, { ...join, map_idx: -1 }, { ...join, gsn: second.data.gsn }]) {
+    a.emit('JOIN_ROOM', invalid);
+    assert.equal((await nextEvent(a, 'MATCH_ERROR')).code, '4003');
+  }
+  for (let i = 0; i < 2; i++) {
+    a.emit('JOIN_ROOM', join);
+    const ack = await nextEvent(a, 'JOIN_ROOM');
+    assert.equal(ack.ready, 1);
+    assert.equal(ack.roomid, roomid);
+    assert.match(ack.server_ms, /^\d+$/);
+  }
+  assert.equal(starts.length, 0);
+  const both = Promise.all([nextEvent(a, 'START'), nextEvent(b, 'START'), nextEvent(b, 'JOIN_ROOM')]);
+  b.emit('JOIN_ROOM', { ...join, gsn: second.data.gsn });
+  const [left, right, ack] = await both;
+  assert.equal(ack.ready, 2);
+  assert.deepEqual(left, right);
+  assert.equal(left.roomid, roomid);
+  assert.equal(left.map_idx, map_idx);
+  assert.deepEqual(left.userlist, userlist.map((user) => user.gsn));
+  assert.equal(left.master, first.data.gsn);
+  assert.equal(left.play_seconds, table('BattleMode').find((mode) => mode.ModeID === 1).PlayTime);
+  assert.ok(Number(left.start_ms) >= Number(ack.server_ms) + 1500);
+  a.emit('JOIN_ROOM', join);
+  await nextEvent(a, 'JOIN_ROOM');
+  const leftRoom = Promise.all([nextEvent(a, 'LEAVE_ROOM'), nextEvent(b, 'LEAVE_ROOM')]);
+  b.emit('LEAVE_ROOM', { roomid });
+  for (const event of await leftRoom) assert.deepEqual(event, { roomid, reason: 'left' });
+  assert.equal(starts.length, 1);
+  a.emit('MATCH_REQUEST', request);
+  await nextEvent(a, 'MATCH_WAITING');
+});
+
+test('Dev Socket.IO relays actions and shares HP and gems only inside the active room', { timeout: 15000 }, async (t) => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '3' }));
+  t.after(() => app.close());
+  async function pair(prefix) {
+    const players = [];
+    for (const suffix of ['A', 'B', 'C']) {
+      const login = await app.post(guest());
+      success(await app.post(authenticated(login, 'user_nickupdate', { nickname: prefix + suffix })));
+      const socket = loginSocket(app, login.data);
+      await nextEvent(socket, 'LOGIN');
+      const received = [];
+      socket.on('HIPASS', (event) => received.push(event));
+      players.push({ socket, received, gsn: login.data.gsn });
+    }
+    const [a, b, c] = players;
+    a.socket.emit('MATCH_REQUEST', { channelno: 1, char_selection: 201001, gsn: a.gsn });
+    await nextEvent(a.socket, 'MATCH_WAITING');
+    b.socket.emit('MATCH_REQUEST', { channelno: 1, char_selection: 201001, gsn: b.gsn });
+    await nextEvent(b.socket, 'MATCH_WAITING');
+    c.socket.emit('MATCH_REQUEST', { channelno: 1, char_selection: 201001, gsn: c.gsn });
+    const { roomid, map_idx } = await nextEvent(a.socket, 'MATCH_INFO');
+    const ready = nextEvent(a.socket, 'START');
+    for (const { socket, gsn } of players) socket.emit('JOIN_ROOM', { roomid, map_idx, channelno: 1, gsn });
+    const match = await ready;
+    return { a, b, roomid, startMs: Number(match.start_ms), roster: match.userlist };
+  }
+  const { a, b, roomid, roster } = await pair('Alpha');
+  const states = [[], []];
+  [a, b].forEach((p, i) => p.socket.on('HISYNC', (event) => states[i].push(event)));
+  const cPos = { x: -1.25, y: 3.5, z: 45.5 };
+  const move = { tag: 'MOVE', roomid, gsn: a.gsn, cPos };
+  a.socket.emit('HIPASS', move);
+  assert.equal((await nextEvent(a.socket, 'HIPASS_ERROR')).code, '4003');
+  const other = await pair('Bravo');
+  const foreign = [];
+  other.a.socket.on('HISYNC', (event) => foreign.push(event));
+  await new Promise((resolve) => setTimeout(resolve, other.startMs - Date.now() + 20));
+  const botMove = { ...move, gsn: roster[4] };
+  b.socket.emit('HIPASS', botMove);
+  await nextEvent(b.socket, 'HIPASS_ERROR');
+  a.socket.emit('HIPASS', botMove);
+  assert.deepEqual(await nextEvent(b.socket, 'HIPASS'), { ...botMove, sender: a.gsn });
+  for (const invalid of [{ roomid: other.roomid }, { gsn: b.gsn }, { cPos: { ...cPos, z: 500 } },
+    { tag: 'FIRE', idx: 1, wID: 1 }, { tag: 'LIFE' }]) {
+    a.socket.emit('HIPASS', { ...move, ...invalid });
+    await nextEvent(a.socket, 'HIPASS_ERROR');
+  }
+  const fire = { ...move, tag: 'FIRE', idx: 1, wID: 0, dPos: { x: 2, y: -3, z: 0 } };
+  const end = { tag: 'FIRE_END', roomid, gsn: a.gsn, idx: 1, wID: 0 };
+  for (const action of [move, { ...move, cPos: { ...cPos, z: 1000 } }, fire, end]) {
+    a.socket.emit('HIPASS', { ...action, sender: b.gsn });
+    assert.deepEqual(await nextEvent(b.socket, 'HIPASS'), { ...action, sender: a.gsn });
+  }
+  const skill = { ...fire, gsn: b.gsn, wID: 1 };
+  b.socket.emit('HIPASS', skill);
+  assert.deepEqual(await nextEvent(a.socket, 'HIPASS'), { ...skill, sender: b.gsn });
+  await new Promise((resolve) => setTimeout(resolve, other.startMs + 5050 - Date.now()));
+  const gem = states[0].find((e) => e.tag === 'SPAWNJAM');
+  assert.equal(gem.roomid, roomid);
+  const position = { x: gem.x, y: gem.y, z: 1000 };
+  a.socket.emit('HIPASS', { ...move, cPos: position });
+  await nextEvent(b.socket, 'HIPASS');
+  const shot = { ...skill, idx: 5, cPos: { ...position, z: 0 } };
+  b.socket.emit('HIPASS', shot);
+  await nextEvent(a.socket, 'HIPASS');
+  const hit = { roomid, tag: 'HIT', gsn: a.gsn, idx: 5, wID: 1, cLife: -99999 };
+  b.socket.emit('HISYNC', { ...hit, roomid: other.roomid });
+  await nextEvent(b.socket, 'HISYNC_ERROR');
+  b.socket.emit('HISYNC', hit);
+  b.socket.emit('HISYNC', hit);
+  await nextEvent(b.socket, 'HISYNC_ERROR');
+  const botHit = { ...hit, actor: roster[4], gsn: b.gsn, wID: 0, idx: 1 };
+  a.socket.emit('HIPASS', { ...fire, gsn: roster[4], cPos: shot.cPos });
+  await nextEvent(b.socket, 'HIPASS');
+  b.socket.emit('HISYNC', botHit);
+  await nextEvent(b.socket, 'HISYNC_ERROR');
+  const damages = Promise.all([nextEvent(a.socket, 'HISYNC'), nextEvent(b.socket, 'HISYNC')]);
+  a.socket.emit('HISYNC', botHit);
+  const [damage, copy] = await damages;
+  assert.deepEqual(damage, copy);
+  assert.equal(damage.sGsn, roster[4]);
+  assert.equal(damage.gsn, b.gsn);
+  assert.ok(damage.hp < 1300 && damage.hp > 0);
+  assert.deepEqual(states[0], states[1]);
+  assert.deepEqual(states[0].filter((e) => e.tag === 'LIFE').map((e) => e.hp), [1120, damage.hp]);
+  assert.deepEqual(states[0].filter((e) => e.tag === 'GETJAM').map((e) => e.gsn), [a.gsn]);
+  assert.ok(foreign.length > 0 && foreign.every((e) => e.roomid === other.roomid));
+  assert.deepEqual([a, b, other.a, other.b].map((p) => p.received.length), [2, 7, 0, 0]);
+
+  // Exercise loss of the AI host and loss of the non-host in independent rooms.
+  for (const [lost, survivor, id] of [[a, b, roomid], [other.b, other.a, other.roomid]]) {
+    const handoff = nextEvent(survivor.socket, 'HISYNC');
+    lost.socket.disconnect();
+    const takeover = await handoff;
+    assert.equal(takeover.tag, 'BOT_TAKEOVER');
+    assert.equal(takeover.master, survivor.gsn);
+    assert.equal(takeover.roomid, id);
+    assert.deepEqual(takeover.actors.map((p) => p.gsn), [lost.gsn, ...roster.slice(3)]);
+    if (lost === a) assert.equal(takeover.actors[0].idx, 3);
+    const result = nextEvent(survivor.socket, 'HISYNC');
+    survivor.socket.emit('HIPASS', { ...move, roomid: id, gsn: survivor.gsn });
+    survivor.socket.emit('HIPASS', { ...fire, roomid: id, gsn: lost.gsn, idx: 4 });
+    survivor.socket.emit('HISYNC', { ...hit, roomid: id, actor: lost.gsn, gsn: survivor.gsn, wID: 0, idx: 4 });
+    const after = await result;
+    assert.equal(after.sGsn, lost.gsn);
+    assert.equal(after.hp, (lost === a ? damage.hp : 1300) - 150);
+    survivor.socket.emit('LEAVE_ROOM', { roomid: id });
+    await nextEvent(survivor.socket, 'LEAVE_ROOM');
+  }
+  b.socket.emit('HIPASS', skill);
+  await nextEvent(b.socket, 'HIPASS_ERROR');
+});
+
+function skillGame(id, defense = false, opponent = 201001, royale = false) {
+  const { createTeamJam, createDefenseCombat, createRoyaleCombat } = require('./multiplayer/team-jam.cjs');
+  const tables = new Map(['Character', 'CharacterUpgrade', 'ShotType', 'BulletType', 'BattleMode'].map(name =>
+    [`${name}Table`, table(name)]));
+  const profiles = (royale ? [id, opponent, opponent] : [id, opponent]).map((char_id, i) => ({
+    char_id, gsn: i ? `bot-${i}` : 'A', spawn_idx: i, health_lv: 0, primary_lv: 0, super_lv: 0,
+  }));
+  const events = [];
+  const game = (royale ? createRoyaleCombat : defense ? createDefenseCombat : createTeamJam)(profiles, tables, 0,
+    royale ? 150000 : defense ? 300000 : 180000, event => events.push(event), 0);
+  const cPos = { x: 0, y: 0 };
+  game.action({ tag: 'MOVE', gsn: 'bot-1', cPos }, 0);
+  const fire = { tag: 'FIRE', gsn: 'A', wID: 1, idx: 1, cPos, dPos: cPos };
+  return { game, events, fire };
+}
+
+for (const royale of [false, true]) test(`${royale ? 'Battle Royale' : 'Dev'} combat resolves primary and super contacts for all 21 heroes`, () => {
+  for (const hero of table('Character').filter(row => row.Type === 0)) {
+    const { game, fire, events } = skillGame(hero.CharacterID, false, 201001, royale);
+    for (const wID of [0, 1]) {
+      const idx = wID ? 20 : 1;
+      assert.ok(game.action({ ...fire, wID, idx }, 6000), hero.PrefabID);
+      if (game.summonOwner(`A_${idx}`)) continue;
+      if (wID && hero.CharacterID === 204002) {
+        const before = events.findLast(e => e.gsn === 'bot-1').hp;
+        game.tick(6001);
+        assert.equal(events.findLast(e => e.gsn === 'bot-1').hp, before - 210);
+        continue;
+      }
+      if (wID && hero.CharacterID === 202004) {
+        game.tick(7000);
+        assert.equal(events.findLast(e => e.gsn === 'bot-1').hp, 700);
+        continue;
+      }
+      const heal = wID && hero.CharacterID === 201002;
+      assert.ok(game.contact('A', { gsn: heal ? 'A' : 'bot-1', wID, idx }, 6001), hero.PrefabID);
+      assert.ok(events.some(e => e.tag === 'LIFE' && Number.isFinite(e.hp)));
+    }
+  }
+});
+
+test('Battle Royale treats even slots as opponents and removes summons permanently with their owner', () => {
+  const { game, fire, events } = skillGame(201006, false, 201001, true);
+  const cPos = { x: 18, y: 0 };
+  const victim = 'bot-2';
+  assert.ok(game.action({ ...fire, cPos, dPos: cPos }, 5000));
+  assert.ok(game.action({ tag: 'MOVE', gsn: victim, cPos }, 5000));
+  const shot = { ...fire, gsn: 'A_1', wID: 0, cPos };
+  for (let idx = 1; idx <= 6; idx++) {
+    const now = 5000 + idx * 1000;
+    assert.ok(game.action({ ...shot, idx }, now));
+    assert.equal(game.contact('A_1', { idx, gsn: 'A', wID: 0 }, now), false);
+    assert.ok(game.contact('A_1', { idx, gsn: victim, wID: 0 }, now));
+  }
+  game.tick(11199);
+  assert.deepEqual(events.filter(e => e.tag === 'DROP_POTION'), [{ tag: 'DROP_POTION', objID: 101, x: 18, y: 0 }]);
+  assert.ok(!events.some(e => e.tag === 'POTION'));
+  game.tick(11200);
+  game.tick(18000);
+  assert.equal(game.standings().rows[0].kills, 1);
+  assert.equal(game.standings().rows[2].rank, 3);
+  assert.equal(game.action({ tag: 'MOVE', gsn: victim, cPos }, 18000), false);
+  assert.deepEqual(events.filter(e => e.tag === 'POTION'), [{ tag: 'POTION', objID: 101, gsn: 'A', cCnt: 1 }]);
+  assert.ok(events.every(e => ['LIFE', 'ELIMINATED', 'POTION', 'DROP_POTION'].includes(e.tag)));
+  assert.ok(game.action({ tag: 'MOVE', gsn: 'bot-1', cPos }, 18000));
+  for (let idx = 1; idx <= 30 && !game.tick(18000); idx += 3) {
+    assert.ok(game.action({ ...shot, gsn: 'bot-1', idx }, 18000));
+    for (let i = 0; i < 3 && !game.tick(18000); i++)
+      assert.ok(game.contact('bot-1', { idx: idx + i, gsn: 'A', wID: 0 }, 18000));
+  }
+  assert.equal(game.summonOwner('A_1'), undefined);
+  assert.deepEqual(events.filter(e => e.tag === 'DROP_POTION').map(e => e.objID), [101, 102]);
+  assert.deepEqual(game.tick(18000).rows.map(p => p.rank), [2, 1, 3]);
+});
+
+test('Battle Royale poison resets on escape but not across corners or active rings', () => {
+  const { game, events } = skillGame(201001, false, 201001, true);
+  const move = (x, y, now) => assert.ok(game.action({ tag: 'MOVE', gsn: 'A', cPos: { x, y } }, now));
+  move(19, 19, 1000);
+  game.tick(16375);
+  assert.deepEqual(events, [{ tag: 'POISON', gsn: 'A', exposed: true }]);
+  move(18.59, 0, 16375);
+  game.tick(16500);
+  assert.deepEqual(events.at(-1), { tag: 'POISON', gsn: 'A', exposed: false });
+  move(18.6, 0, 22750);
+  move(17, 17, 24000);
+  game.tick(24750);
+  assert.ok(!events.some(e => e.tag === 'LIFE'));
+  game.tick(24751);
+  assert.deepEqual(events.filter(e => e.tag === 'LIFE').map(e => [e.gsn, e.hp]), [['A', 500]]);
+  move(0, 0, 25000);
+  game.tick(27751);
+  assert.equal(game.standings().rows[0].alive, true);
+  assert.equal(game.standings().rows[2].rank, 3);
+  assert.ok(game.standings().rows.every(p => !p.firstKill && !p.kills));
+});
+
+test('Battle Royale final wave covers the center and permanently hides exposed boxes', () => {
+  const { game, events } = skillGame(201001, false, 201001, true);
+  for (const gsn of ['A', 'bot-2']) game.action({ tag: 'MOVE', gsn, cPos: { x: 0, y: 0 } }, 0);
+  const hidden = () => events.filter(e => e.tag === 'BOX_HIDE').map(e => e.objID);
+  game.tick(38124);
+  assert.deepEqual(hidden(), []);
+  game.tick(38125);
+  assert.deepEqual(hidden(), [5, 6, 7, 8]);
+  game.tick(100750);
+  assert.equal(new Set(hidden()).size, 12);
+  assert.equal(hidden().length, 12);
+  assert.ok(!events.some(e => e.tag === 'LIFE' || e.tag === 'BOX_RESPAWN'));
+  game.tick(100751);
+  assert.deepEqual(events.filter(e => e.tag === 'LIFE').map(e => e.hp), [500, 500, 500]);
+  const result = game.tick(102751);
+  assert.equal(result.reason, 'last_survivor');
+  assert.deepEqual(result.rows.map(p => p.rank), [3, 2, 1]);
+});
+
+test('Battle Royale poison destroys a summon without hero elimination or potion', () => {
+  const { game, fire, events } = skillGame(201006, false, 201001, true);
+  assert.ok(game.action({ ...fire, cPos: { x: 16, y: 0 }, dPos: { x: 19, y: 0 } }, 10000));
+  game.tick(18376);
+  assert.deepEqual(events.map(e => [e.tag, e.gsn, e.hp]), [['LIFE', 'A_1', 300], ['LIFE', 'A_1', 0]]);
+  assert.equal(game.summonOwner('A_1'), undefined);
+  assert.equal(game.standings().remaining, 3);
+});
+
+test('Battle Royale area hits stationary spawn targets and stops at the final elimination', () => {
+  const { game, fire, events } = skillGame(204002, false, 201001, true);
+  const cPos = { x: 9, y: 18 };
+  assert.ok(game.action({ tag: 'MOVE', gsn: 'bot-1', cPos }, 5000));
+  assert.ok(game.action({ ...fire, cPos }, 5000));
+  for (let i = 0; i < 6; i++) assert.equal(game.tick(5000 + i * 400), undefined);
+  const result = game.tick(7400);
+  assert.equal(result.reason, 'last_survivor');
+  assert.deepEqual(result.rows.map(p => [p.rank, p.kills]), [[1, 2], [3, 0], [2, 0]]);
+  assert.deepEqual(events.filter(e => e.tag === 'ELIMINATED').map(e => e.remaining), [2, 1]);
+  assert.equal(game.action({ ...fire, idx: 22 }, 7500), false);
+  assert.equal(game.tick(150000), result);
+});
+
+test('Battle Royale clears placed mines on elimination and never respawns the owner', () => {
+  const { game, fire, events } = skillGame(201005, false, 201001, true);
+  assert.ok(game.action(fire, 5000));
+  for (let idx = 1; idx <= 30 && game.standings().remaining === 3; idx += 3) {
+    assert.ok(game.action({ ...fire, gsn: 'bot-1', idx, wID: 0 }, 6000));
+    for (let i = 0; i < 3 && game.standings().remaining === 3; i++)
+      assert.ok(game.contact('bot-1', { idx: idx + i, gsn: 'A', wID: 0 }, 6000));
+  }
+  game.tick(15000);
+  assert.equal(game.standings().remaining, 2);
+  assert.equal(game.contact('A', { gsn: 'bot-1', idx: 1, wID: 1 }, 15000), false);
+  assert.equal(game.action({ ...fire, idx: 2 }, 15000), false);
+  assert.ok(!events.some(e => e.tag === 'RESPAWN'));
+});
+
+test('Dev Pharaoh follows the caster for ten pulses without duplicate client damage', () => {
+  for (const defense of [true, false]) {
+    const { game, fire, events } = skillGame(204002, defense, 204003);
+    const hp = () => events.filter(e => e.tag === 'LIFE').map(e => [e.gsn, e.hp]);
+    assert.ok(game.action({ ...fire, cPos: { x: 2.6, y: 0 } }, 6000));
+    game.tick(6000);
+    assert.deepEqual(hp(), [['bot-1', 2290]]);
+    assert.equal(game.contact('A', { gsn: 'bot-1', idx: 1, wID: 1 }, 6001), false);
+    game.tick(6399);
+    assert.equal(hp().length, 1);
+    for (let now = 6400; now <= 10400; now += 400) game.tick(now);
+    assert.deepEqual(hp(), Array.from({ length: 10 }, (_, i) => ['bot-1', 2500 - 210 * (i + 1)]));
+  }
+});
+
+test('Dev Pharaoh respects shields, moving range and early skill cancellation', () => {
+  const { game, fire, events } = skillGame(204002, true);
+  game.action(fire, 4600);
+  game.tick(4600);
+  game.action({ tag: 'MOVE', gsn: 'A', cPos: { x: 8, y: 0 } }, 4900);
+  game.tick(5000);
+  assert.deepEqual(events, []);
+  game.action({ tag: 'MOVE', gsn: 'bot-1', cPos: { x: 5.4, y: 0 } }, 5300);
+  game.tick(5400);
+  game.action({ ...fire, tag: 'FIRE_END' }, 5500);
+  game.tick(5800);
+  assert.deepEqual(events, [{ tag: 'LIFE', gsn: 'bot-1', hp: 1090, sGsn: 'A' }]);
+});
+
+test('Dev Rockstar damages enemies and heals allies for seven pulses without client hits', () => {
+  for (const defense of [false, true]) {
+    const { game, fire, events } = skillGame(202004, defense);
+    game.action({ tag: 'MOVE', gsn: 'A', cPos: fire.cPos }, 5400);
+    assert.ok(game.action({ ...fire, gsn: 'bot-1', wID: 0 }, 5500));
+    for (const idx of [1, 2]) assert.ok(game.contact('bot-1', { gsn: 'A', wID: 0, idx }, 5500));
+    const cast = { ...fire, dPos: { x: 1, y: 0 } };
+    assert.ok(game.action(cast, 6000));
+    const hp = gsn => events.filter(e => e.tag === 'LIFE' && e.gsn === gsn).map(e => e.hp);
+    game.tick(6999);
+    assert.deepEqual(hp('bot-1'), []);
+    game.tick(7000);
+    assert.deepEqual(hp('A'), [1250, 1100, 1260]);
+    assert.deepEqual(hp('bot-1'), [1100]);
+    assert.equal(game.contact('A', { gsn: 'bot-1', wID: 1, idx: 1 }, 7001), false);
+    game.tick(7050);
+    const move = (x, now) => game.action({ tag: 'MOVE', gsn: 'bot-1', cPos: { x, y: 0 } }, now);
+    move(4, 7051);
+    game.tick(8000);
+    assert.equal(hp('A').at(-1), 1400);
+    assert.deepEqual(hp('bot-1'), [1100]);
+    move(0, 8050);
+    for (let now = 9000; now <= 15000; now += 1000) game.tick(now);
+    assert.deepEqual(hp('bot-1'), [1100, 900, 700, 500, 300, 100]);
+  }
+});
+
+test('Dev Rockstar range is clamped and spawn protection blocks early pulses', () => {
+  const { game, fire, events } = skillGame(202004, true);
+  game.action({ tag: 'MOVE', gsn: 'bot-1', cPos: { x: 5, y: 0 } }, 3000);
+  game.action({ ...fire, dPos: { x: 10, y: 0 } }, 3000);
+  game.tick(4000);
+  assert.deepEqual(events, []);
+  game.tick(5000);
+  assert.deepEqual(events, [{ tag: 'LIFE', gsn: 'bot-1', hp: 1100, sGsn: 'A' }]);
+});
+
+test('Dev Soldier mines remain armed after two seconds, hit once and retire on FIRE_END', () => {
+  for (const defense of [true, false]) {
+    const { game, fire, events } = skillGame(201005, defense);
+    const hit = { gsn: 'bot-1', wID: 1, idx: 1 };
+    assert.ok(game.action(fire, 6000));
+    assert.ok(game.action({ ...fire, idx: 2 }, 12000));
+    assert.ok(game.action({ tag: 'MOVE', gsn: 'A', cPos: { x: 9, y: 0 } }, 12500));
+    game.tick(20000);
+    assert.ok(game.contact('A', hit, 20001));
+    assert.deepEqual(events.at(-1), { tag: 'LIFE', gsn: 'bot-1', hp: 820, sGsn: 'A' });
+    assert.equal(game.contact('A', hit, 20002), false);
+    assert.ok(game.action({ ...fire, tag: 'FIRE_END', idx: 2 }, 20003));
+    assert.equal(game.contact('A', { ...hit, idx: 2 }, 20004), false);
+  }
+});
+
+test('Dev Soldier mine still works during respawn but ordinary shots are cleared', () => {
+  const { game, fire, events } = skillGame(201005, true);
+  assert.ok(game.action(fire, 6000));
+  assert.ok(game.action({ ...fire, idx: 2, wID: 0 }, 6100));
+  for (let idx = 1; idx <= 10; idx++) {
+    if (idx % 3 === 1) assert.ok(game.action({ ...fire, gsn: 'bot-1', idx, wID: 0 }, 6200));
+    assert.ok(game.contact('bot-1', { gsn: 'A', idx, wID: 0 }, 6200));
+  }
+  assert.equal(events.at(-1).tag, 'DROP_POTION');
+  assert.equal(game.contact('A', { gsn: 'bot-1', idx: 2, wID: 0 }, 6300), false);
+  assert.ok(game.contact('A', { gsn: 'bot-1', idx: 1, wID: 1 }, 6400));
+  assert.equal(events.at(-1).hp, 820);
+  assert.ok(game.action({ ...fire, tag: 'FIRE_END' }, 9400));
+});
+
+test('Dev Medusa and Spider effects require an unshielded hit and obey repeat timing', () => {
+  for (const [id, rate, time] of [[202007, 0.5, 3], [203001, 0, 1.8]]) {
+    for (const defense of [true, false]) {
+      const { game, events, fire } = skillGame(id, defense);
+      const hit = { gsn: 'bot-1', wID: 1, idx: 1 };
+      assert.ok(game.action(fire, 4900));
+      assert.equal(game.contact('A', hit, 4999), false);
+      assert.equal(events.length, 0);
+      assert.ok(game.contact('A', hit, 5100));
+      assert.deepEqual(events.at(-1), { tag: 'SPEED', gsn: 'bot-1', rate, time });
+      assert.equal(game.contact('A', hit, 5200), false);
+      assert.equal(game.contact('A', hit, 5800), id === 202007);
+    }
+  }
+});
+
+test('Dev Pirate and Clown replace the oldest summon and credit the hero for kills', () => {
+  for (const [id, damage] of [[201006, 220], [204003, 240]]) {
+    const { game, events, fire } = skillGame(id);
+    for (let idx = 1; idx <= 4; idx++) assert.ok(game.action({ ...fire, idx }, 5000));
+    const shot = { ...fire, wID: 0, gsn: 'A_4' };
+    assert.equal(game.action({ ...shot, gsn: 'A_1' }, 6000), false);
+    assert.equal(game.summonOwner('A_2'), 'A');
+    for (let idx = 1; idx <= 6; idx++) {
+      const now = 5000 + idx * 1000;
+      assert.ok(game.action({ ...shot, idx }, now));
+      assert.ok(game.contact('A_4', { idx, gsn: 'bot-1', wID: 0 }, now));
+      assert.equal(events.findLast(e => e.tag === 'LIFE').hp, Math.max(0, 1300 - idx * damage));
+    }
+    assert.deepEqual(game.standings().rows.map(p => p.kills), [1, 0]);
+  }
+});
+
+test('Dev Defense summons damage objectives and die without a hero potion or respawn', () => {
+  const { game, fire, events } = skillGame(201006, true);
+  const cPos = { x: 0, y: 14 };
+  assert.ok(game.action({ ...fire, cPos, dPos: cPos }, 6000));
+  assert.ok(game.action({ ...fire, cPos, gsn: 'A_1', wID: 0 }, 6100));
+  assert.ok(game.contact('A_1', { gsn: 'tower-1', wID: 0, idx: 1 }, 6200));
+  assert.deepEqual(events.pop(), { tag: 'TOWER', side: 1, hp: 4780, sGsn: 'A' });
+  for (let idx = 1; idx <= 8; idx++) {
+    if (idx % 3 === 1) assert.ok(game.action({ ...fire, gsn: 'bot-1', idx, cPos, wID: 0 }, 6500));
+    assert.ok(game.contact('bot-1', { gsn: 'A_1', idx, wID: 0 }, 6500));
+  }
+  assert.equal(game.summonOwner('A_1'), undefined);
+  game.tick(13000);
+  assert.ok(events.every(e => e.tag === 'LIFE'));
+  assert.equal(events.at(-1).hp, 0);
+});
+
+function teamJam(ids = ['A', 'B']) {
+  const { createTeamJam } = require('./multiplayer/team-jam.cjs');
+  const tables = new Map(['Character', 'CharacterUpgrade', 'ShotType', 'BulletType'].map((name) =>
+    [`${name}Table`, table(name)]));
+  const profiles = ids.map((gsn) => ({
+    gsn, char_id: 201001, health_lv: 0, primary_lv: 0, super_lv: 0,
+  }));
+  const events = [];
+  const game = createTeamJam(profiles, tables, 0, 180000, (event) => events.push(event));
+  function collectTen() {
+    for (let i = 0; i < 10; i++) {
+      const time = 100 + i * 10000;
+      game.tick(time);
+      const gem = events.findLast((event) => event.tag === 'SPAWNJAM');
+      const gsn = ids[(i * 2) % ids.length];
+      for (const actor of ids) {
+        game.action({ tag: 'MOVE', sender: 'A', gsn: actor, cPos: actor === gsn ? gem : { x: 6, y: 0 } }, time);
+      }
+      game.tick(time + 250);
+    }
+    assert.equal(events.findLast((e) => e.tag === 'SCORE').scoreA, 10);
+  }
+  return { game, events, collectTen };
+}
+
+const { createBattleRoyaleRules } = require('./multiplayer/battle-royale.cjs');
+
+function royale(ids) {
+  return createBattleRoyaleRules(ids.map(gsn => ({ gsn })), new Map([['BattleModeTable', table('BattleMode')]]), 1000);
+}
+
+test('Battle Royale ranks eight heroes in elimination order and stops at the last survivor', () => {
+  const ids = ['A', 'B', 'bot-2', 'bot-3', 'bot-4', 'bot-5', 'bot-6', 'bot-7'];
+  const game = royale(ids);
+  assert.ok(game.eliminate('bot-7', null, 1000));
+  assert.equal(game.isAlive('bot-7'), false);
+  assert.equal(game.eliminate('bot-7', 'A', 1001), false);
+  assert.equal(game.eliminate('A', 'bot-7', 1002), false);
+  assert.ok(game.eliminate('B', 'bot-3', 1100));
+  for (const id of ids.slice(2, 7)) assert.ok(game.eliminate(id, 'A', 1200));
+  const result = game.tick(1200);
+  assert.equal(result.reason, 'last_survivor');
+  assert.equal(result.remaining, 1);
+  assert.deepEqual(result.rows.map(row => row.rank), [1, 7, 6, 5, 4, 3, 2, 8]);
+  assert.deepEqual(result.rows.map(row => row.kills), [5, 0, 0, 1, 0, 0, 0, 0]);
+  assert.deepEqual(result.rows.filter(row => row.firstKill).map(row => row.gsn), ['bot-3']);
+  assert.equal(game.eliminate('A', null, 1201), false);
+  assert.deepEqual(game.tick(151000), result);
+});
+
+test('Battle Royale deadline preserves eliminated ranks and ties survivors without awarding first place', () => {
+  const game = royale(['A', 'B', 'C', 'D']);
+  assert.ok(game.eliminate('C', 'A', 150999));
+  assert.equal(game.tick(150999), undefined);
+  assert.equal(game.eliminate('D', 'A', 151000), false);
+  const result = game.tick(151000);
+  assert.equal(result.reason, 'timeout');
+  assert.deepEqual(result.rows.map(row => row.rank), [3, 3, 4, 3]);
+  assert.deepEqual(result.rows.map(row => row.deaths), [0, 0, 1, 0]);
+});
+
+test('Battle Royale duel ignores early deaths, unknown actors, summons and self kills', () => {
+  const game = royale(['A', 'B']);
+  assert.equal(game.eliminate('B', 'A', 999), false);
+  assert.equal(game.eliminate('A_1', 'B', 1000), false);
+  assert.equal(game.eliminate('B', 'unknown', 1000), false);
+  assert.equal(game.eliminate('A', 'A', 1000), false);
+  assert.equal(game.standings().remaining, 2);
+  assert.ok(game.eliminate('A', null, 1001));
+  assert.deepEqual(game.tick(1001).rows.map(row => [row.rank, row.kills]), [[2, 0], [1, 0]]);
+});
+
+test('Battle Royale rejects invalid rosters and timestamps', () => {
+  for (const ids of [['A'], ['A', 'A'], ['A', ''], Array.from('123456789')]) {
+    assert.throws(() => royale(ids), RangeError);
+  }
+  assert.throws(() => royale(['A', 'B']).tick(NaN), RangeError);
+});
+
+const { createDefenseTowers } = require('./multiplayer/team-defense.cjs');
+
+test('Defense stops at the first destroyed tower and credits only remaining HP', () => {
+  const towers = createDefenseTowers(5000, 100, 200);
+  assert.equal(towers.hit(0, 1000, 99), 0);
+  assert.equal(towers.hit(0, 1200, 100), 1200);
+  assert.equal(towers.tick(101), undefined);
+  assert.equal(towers.hit(0, 4000, 102), 3800);
+  assert.equal(towers.hit(1, 5000, 102), 0);
+  assert.deepEqual(towers.tick(102), { scoreA: 5000, scoreB: 0 });
+});
+
+test('Defense compares remaining HP at timeout and preserves ties', () => {
+  for (const damage of [0, 125]) {
+    const towers = createDefenseTowers(5000, 100, 200);
+    if (damage) towers.hit(1, damage, 199);
+    assert.equal(towers.hit(0, 5000, 200), 0);
+    assert.deepEqual(towers.tick(200), { scoreA: 5000 - damage, scoreB: 5000 });
+  }
+});
+
+test('Defense rejects invalid tower hits without changing HP', () => {
+  const towers = createDefenseTowers(5000, 100, 200);
+  for (const args of [[2, 10, 100], [1, -10, 100], [0, NaN, 100], [0, 10, NaN]]) {
+    assert.throws(() => towers.hit(...args), RangeError);
+  }
+  assert.deepEqual(towers.score(), { scoreA: 5000, scoreB: 5000 });
+});
+
+test('Dev Team Jam drops gems on death, cancels victory and respawns with protection', () => {
+  const { game, events, collectTen } = teamJam();
+  collectTen();
+  function volley(idx, now) {
+    const fire = { tag: 'FIRE', sender: 'B', gsn: 'B', cPos: { x: 4, y: 0 }, wID: 0, idx };
+    assert.ok(game.action(fire, now));
+    return [0, 1, 2].map((i) => game.contact('B', { gsn: 'A', idx: idx + i, wID: 0 }, now));
+  }
+  volley(1, 91000);
+  volley(4, 91500);
+  volley(7, 92000);
+  assert.equal(events.findLast((e) => e.tag === 'LIFE').hp, 0);
+  assert.equal(events.filter((e) => e.tag === 'SPAWNJAM').length, 20);
+  assert.deepEqual(events.at(-1), { tag: 'SCORE', scoreA: 0, scoreB: 0, countdown_ms: '0' });
+  assert.equal(game.action({ tag: 'MOVE', sender: 'A', gsn: 'A' }, 96999), false);
+  game.tick(97000);
+  assert.deepEqual(events.at(-1), { tag: 'RESPAWN', gsn: 'A', spawn: 0 });
+  game.action({ tag: 'MOVE', sender: 'A', gsn: 'A', cPos: { x: 3, y: 0 } }, 97000);
+  assert.deepEqual(volley(10, 98000), [false, false, false]);
+  assert.deepEqual(volley(13, 102000), [true, true, true]);
+  assert.equal(events.at(-1).hp, 850);
+  assert.equal(game.tick(105350), undefined);
+  game.tick(108000);
+  assert.equal(events.at(-1).hp, 1110);
+  game.tick(109500);
+  assert.equal(events.at(-1).hp, 1300);
+  assert.deepEqual(game.tick(180000), { scoreA: 0, scoreB: 0 });
+});
+
+test('Dev Team Jam counts gems across three teammates and ends after fifteen seconds', () => {
+  const { game, collectTen, events } = teamJam(['A', 'B', 'bot-2', 'bot-3', 'bot-4', 'bot-5']);
+  collectTen();
+  assert.deepEqual([...new Set(events.filter((e) => e.tag === 'GETJAM').map((e) => e.gsn))], ['A', 'bot-2', 'bot-4']);
+  assert.equal(game.tick(105349), undefined);
+  assert.deepEqual(game.tick(105350), { scoreA: 10, scoreB: 0 });
+});
+
+test('Dev Team Jam protects teammates and respawns a bot in its original slot without resetting allies', () => {
+  const { game, collectTen, events } = teamJam(['A', 'B', 'bot-2', 'bot-3', 'bot-4', 'bot-5']);
+  collectTen();
+  const cPos = { x: 4, y: 0 };
+  const fire = { tag: 'FIRE', sender: 'A', gsn: 'bot-5', cPos, wID: 0 };
+  const hit = { gsn: 'bot-4', wID: 0 };
+  assert.ok(game.action({ ...fire, gsn: 'A', idx: 1 }, 91000));
+  assert.equal(game.contact('A', { ...hit, idx: 1 }, 91000), false);
+  for (let i = 0; i < 3; i++) {
+    const now = 91000 + i * 500;
+    const idx = i * 3 + 1;
+    assert.ok(game.action({ ...fire, idx }, now));
+    for (let j = 0; j < 3; j++) assert.ok(game.contact('bot-5', { ...hit, idx: idx + j }, now));
+  }
+  assert.deepEqual(events.at(-1), { tag: 'SCORE', scoreA: 7, scoreB: 0, countdown_ms: '0' });
+  game.tick(97000);
+  assert.deepEqual(events.at(-1), { tag: 'RESPAWN', gsn: 'bot-4', spawn: 4 });
+});
+
+test('Dev Socket.IO removes disconnected waiters and times out a lone guest after ten seconds', {
+  timeout: 15000,
+}, async (t) => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '2' }));
+  t.after(() => app.close());
+  const guest = await battleGuest(app);
+  const request = { channelno: 1, char_selection: 201001, gsn: guest.data.gsn };
+  const a = loginSocket(app, guest.data);
+  await nextEvent(a, 'LOGIN');
+  a.emit('MATCH_REQUEST', request);
+  await nextEvent(a, 'MATCH_WAITING');
+  const disconnected = nextEvent(app.io.of('/').sockets.get(a.id), 'disconnect');
+  a.disconnect();
+  await disconnected;
+  const b = loginSocket(app, guest.data);
+  await nextEvent(b, 'LOGIN');
+  const started = performance.now();
+  b.emit('MATCH_REQUEST', request);
+  assert.deepEqual(await nextEvent(b, 'MATCH_WAITING'), { timeout: 10, count: 1, capacity: 2 });
+  assert.deepEqual(await nextEvent(b, 'MATCH_TIMEOUT'), {});
+  assert.ok(performance.now() - started >= 9990);
+  b.emit('MATCH_REQUEST', request);
+  await nextEvent(b, 'MATCH_WAITING');
+});
+
+test('Dev Team Jam balances upgrade strength while keeping human counts within one', () => {
+  const { balanceTeams } = require('./multiplayer/matchmaking.cjs');
+  const tables = new Map([['CharacterTable', table('Character')]]);
+  const entries = [7, 1, 6, 2].map((health_lv) => ({
+    player: { char_id: 201001, health_lv, primary_lv: 0, super_lv: 0 },
+  }));
+  const levels = balanceTeams(entries, tables).map((entry) => entry.player.health_lv);
+  assert.equal(levels[0] + levels[2], levels[1] + levels[3]);
+  assert.equal(balanceTeams(entries.slice(0, 3), tables)[1].player.health_lv, 7);
+});
+
+for (const [channelno, name] of [[1, 'Team Jam'], [2, 'Defense']]) {
+test(`Dev Socket.IO ${name} fills 1-6 human rosters and transfers bots through successive disconnects`,
+  { timeout: 20000 }, async (t) => {
+    await Promise.all([1, 2, 3, 4, 5, 6].map(async (count) => {
+      const app = await start(':memory:', developmentOptions({
+        MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: String(channelno === 2),
+      }));
+      t.after(() => app.close());
+      const clients = [];
+      for (let i = 0; i < count; i++) {
+        const login = await app.post(guest());
+        success(await app.post(authenticated(login, 'user_nickupdate', { nickname: `Guest${i}` })));
+        const socket = loginSocket(app, login.data);
+        await nextEvent(socket, 'LOGIN');
+        clients.push({ socket, gsn: login.data.gsn });
+      }
+      const matching = Promise.all(clients.map(({ socket }) => nextEvent(socket, 'MATCH_INFO')));
+      const started = performance.now();
+      for (const [i, { socket, gsn }] of clients.entries()) {
+        const request = { gsn, channelno, char_selection: 201001 };
+        socket.emit('MATCH_REQUEST', request);
+        if (i === 5) break;
+        const queue = await nextEvent(clients[0].socket, 'MATCH_WAITING');
+        assert.equal(queue.count, i + 1);
+        assert.equal(queue.capacity, 6);
+        if (count === 4 && i === 2) {
+          socket.emit('MATCH_CANCEL', {});
+          assert.equal((await nextEvent(clients[0].socket, 'MATCH_WAITING')).count, 2);
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          socket.emit('MATCH_REQUEST', request);
+          assert.ok((await nextEvent(clients[0].socket, 'MATCH_WAITING')).timeout <= 9);
+        }
+      }
+      const matches = await matching;
+      const elapsed = performance.now() - started;
+      assert.ok(count === 6 ? elapsed < 3000 : elapsed >= 9990 && elapsed < 11000, `${count}: ${elapsed} ms`);
+      const { roomid, map_idx, userlist } = matches[0];
+      for (const match of matches) assert.deepEqual(match, matches[0]);
+      assert.equal(userlist.length, 6);
+      checkBotNames(userlist);
+      const bots = userlist.slice(count);
+      assert.equal(new Set(bots.map(p => p.char_id)).size, bots.length);
+      assert.ok(bots.every(p => p.char_id !== 201001));
+      assert.deepEqual(userlist.slice(0, count).map((p) => p.gsn), clients.map((p) => p.gsn));
+      assert.equal(userlist.filter((p) => p.gsn.startsWith('bot-')).length, 6 - count);
+      const starts = Promise.all(clients.map(({ socket }) => nextEvent(socket, 'START')));
+      for (const { socket, gsn } of clients) socket.emit('JOIN_ROOM', { roomid, gsn, map_idx, channelno });
+      const results = await starts;
+      for (const result of results) assert.deepEqual(result, results[0]);
+      if (count !== 4) return;
+      await new Promise((resolve) => setTimeout(resolve, Number(results[0].start_ms) - Date.now() + 25));
+      for (const index of [2, 0, 1]) {
+        const remaining = clients.filter((player, i) => i !== index && player.socket.connected);
+        const updates = Promise.all(remaining.map(({ socket }) => new Promise((resolve) => {
+          function onState(event) {
+            if (event.tag !== 'BOT_TAKEOVER') return;
+            socket.off('HISYNC', onState);
+            resolve(event);
+          }
+          socket.on('HISYNC', onState);
+        })));
+        clients[index].socket.disconnect();
+        const events = await updates;
+        for (const event of events) {
+          assert.equal(event.tag, 'BOT_TAKEOVER');
+          assert.equal(event.master, remaining[0].gsn);
+          assert.equal(event.gsn, clients[index].gsn);
+          assert.equal(event.actors.length, 6 - remaining.length);
+          assert.ok(event.actors.every((bot) => !remaining.some((human) => human.gsn === bot.gsn)));
+        }
+        if (remaining.length > 1) {
+          const move = { tag: 'MOVE', roomid, gsn: clients[index].gsn, cPos: { x: 1, y: 5, z: 0 } };
+          remaining[0].socket.emit('HIPASS', move);
+          assert.equal((await nextEvent(remaining[1].socket, 'HIPASS')).sender, remaining[0].gsn);
+        }
+      }
+      clients[3].socket.disconnect();
+    }));
+  });
+}
+
+async function rewardRoom(t, count) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: String(count),
+  }));
+  t.after(() => app.close());
+  const players = [];
+  for (let i = 0; i < count; i++) {
+    const login = await app.post(guest());
+    success(await app.post(authenticated(login, 'user_nickupdate', { nickname: `Reward${i}` })));
+    const socket = loginSocket(app, login.data);
+    await nextEvent(socket, 'LOGIN');
+    const lobby = async () => success(await app.post(authenticated(login, 'check_lobby')));
+    players.push({ login, gsn: login.data.gsn, socket, lobby, before: await lobby() });
+  }
+  const match = nextEvent(players[0].socket, 'MATCH_INFO');
+  for (const { socket, gsn } of players) {
+    socket.emit('MATCH_REQUEST', { gsn, channelno: 1, char_selection: 201001 });
+    if (socket !== players.at(-1).socket) await nextEvent(socket, 'MATCH_WAITING');
+  }
+  const { roomid, map_idx } = await match;
+  const starts = Promise.all(players.map(({ socket }) => nextEvent(socket, 'START')));
+  for (const { socket, gsn } of players) socket.emit('JOIN_ROOM', { gsn, roomid, map_idx, channelno: 1 });
+  const [clock] = await starts;
+  const finish = async () => {
+    const results = Promise.all(players.filter((p) => p.socket.connected).map((p) => nextEvent(p.socket, 'LEAVE_ROOM')));
+    t.mock.timers.setTime(Number(clock.start_ms) + clock.play_seconds * 1000);
+    return results;
+  };
+  return { app, roomid, map_idx, players, finish, startMs: Number(clock.start_ms) };
+}
+
+test('Dev rewards: server settles win and loss once, excludes a takeover and rejects solo API claims',
+  { timeout: 10000 }, async (t) => {
+    const { app, roomid, map_idx, players: [a, b, c], finish, startMs } = await rewardRoom(t, 3);
+    const fields = battleFields(1, { room_id: roomid, map_idx: String(map_idx) });
+    error(await app.post(authenticated(a.login, 'game_entryfee', fields)), '4003');
+    error(await app.post(authenticated(a.login, 'game_singleresult', fields)), '4003');
+    const spawn = nextEvent(a.socket, 'HISYNC');
+    t.mock.timers.setTime(startMs + 100);
+    const gem = await spawn;
+    const pickup = nextEvent(a.socket, 'HISYNC');
+    t.mock.timers.setTime(startMs + 500);
+    a.socket.emit('HIPASS', { roomid, gsn: a.gsn, tag: 'MOVE', cPos: { x: gem.x, y: gem.y, z: 1000 } });
+    assert.equal((await pickup).tag, 'GETJAM');
+    const disconnected = nextEvent(app.io.of('/').sockets.get(c.socket.id), 'disconnect');
+    c.socket.disconnect();
+    await disconnected;
+    const [win, loss] = await finish();
+    assert.equal(win.reason, 'finished');
+    assert.deepEqual([win.win, loss.win, win.mvp, loss.mvp, win.scoreA, win.scoreB], [1, 2, a.gsn, a.gsn, 1, 0]);
+    assert.deepEqual([win.reward.winGold, win.reward.mvpGold, win.reward.trophy, win.reward.chestReceive],
+      ['6', '5', '5', '1']);
+    assert.deepEqual([loss.reward.winGold, loss.reward.mvpGold, loss.reward.trophy], ['2', '0', '0']);
+    assert.equal(Number(win.reward.accExp), Number(a.before.user_info.exp) + 8);
+    assert.equal(Number(loss.reward.accExp), Number(b.before.user_info.exp) + 3);
+    assert.deepEqual((await c.lobby()).user_info, c.before.user_info);
+    const after = await a.lobby();
+    assert.equal(Number(after.user_info.win_sum), Number(a.before.user_info.win_sum) + 1);
+    assert.equal(after.user_info.exp, win.reward.accExp);
+    assert.equal((await b.lobby()).user_info.exp, loss.reward.accExp);
+    error(await app.post(authenticated(a.login, 'game_singleresult', fields)), '4003');
+    a.socket.emit('LEAVE_ROOM', { roomid });
+    assert.deepEqual(await a.lobby(), after);
+  });
+
+test('Dev rewards: one human and five bots receive only one personal draw receipt', { timeout: 5000 }, async (t) => {
+  const { players: [player], finish } = await rewardRoom(t, 1);
+  const [receipt] = await finish();
+  assert.equal(receipt.win, 3);
+  assert.equal(receipt.reward.trophy, '0');
+  assert.equal(receipt.reward.winGold, '4');
+  assert.equal(Number((await player.lobby()).user_info.exp), Number(player.before.user_info.exp) + 5);
+});
+
+test('Dev rewards: a failed second payout rolls back the whole room', { timeout: 5000 }, async (t) => {
+  const { players, finish } = await rewardRoom(t, 2);
+  let rolls = 0;
+  const randomInt = crypto.randomInt;
+  t.mock.method(crypto, 'randomInt', (...args) => {
+    if (args[0] === 10000 && ++rolls === 2) throw new Error('Simulated second reward failure');
+    return randomInt(...args);
+  });
+  const results = await finish();
+  assert.equal(rolls, 2);
+  for (const [i, player] of players.entries()) {
+    assert.equal(results[i].reason, 'settlement_failed');
+    assert.equal(results[i].reward, undefined);
+    assert.deepEqual(await player.lobby(), player.before);
+  }
+});
 
 async function progressionFixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hero-pocket-progression-'));
@@ -930,7 +2803,7 @@ test('gold purchases follow all table prices including 500001, never trust submi
     error(await f.post('shop_buyitem', { ...fields, product_id: '600001' }), '4003');
     error(await f.post('shop_buyitem', { ...fields, request_id: crypto.randomUUID() }), '4003');
   }
-  for (const id of ['110001', '400001', '200005', '999999']) {
+  for (const id of ['110001', '400001', '999999']) {
     error(await f.post('shop_buyitem', {
       product_id: id, shop_instance: shop.shop_instance, request_id: crypto.randomUUID(),
     }), '4003');
@@ -1084,6 +2957,31 @@ test('shop offers, purchases and free gifts are account-scoped with atomic recei
   f.db.exec('DROP TRIGGER reject_shop_receipt');
   success(await f.post('shop_buyitem', fields));
   assert.deepEqual(success(await f.post('shop_getshopinfo', identity)).curGold, '100');
+});
+
+test('daily Legend offers unlock each newly released hero and allow real skill upgrades', async t => {
+  const f = await progressionFixture(t);
+  const legends = table('Shop').filter(p => p.Category === 2 && p.IsActive === 1
+    && table('Character').some(h => h.CharacterID === p.ItemID && h.Tier === 4));
+  let index;
+  t.mock.method(crypto, 'randomInt', max => max === legends.length ? index : 0);
+  for (const id of [201005, 202002, 202003, 202004, 203002, 204001, 204002]) {
+    index = legends.findIndex(p => p.ItemID === id);
+    assert.ok(index >= 0);
+    f.edit(state => { delete state.shop; state.user_info.gold = '5100'; });
+    const shop = success(await f.post('shop_getshopinfo')).shop_info;
+    const purchase = success(await f.post('shop_buyitem', {
+      product_id: shop.items.at(-1).product_id, shop_instance: shop.shop_instance, request_id: crypto.randomUUID(),
+    }));
+    assert.equal(purchase.item_id, String(id));
+    assert.equal(purchase.curCount, '2');
+    assert.equal(purchase.curGold, '200');
+    const upgrade = success(await f.post('character_upgradeskill', {
+      char_id: String(id), skill_type: '1', expected_level: '0', request_id: crypto.randomUUID(),
+    }));
+    assert.equal(upgrade.skill_value, '1');
+    assert.equal(upgrade.remain_stone, '0');
+  }
 });
 
 test('daily shop rarity cutoffs match the existing 50/10/20 percent UI rules without duplicate heroes', async (t) => {
@@ -2245,7 +4143,7 @@ test('explicit hero weights honor every cumulative boundary and missing weights 
     }
     return min === 10000 ? 0 : index % min;
   });
-  for (index = 0; index < 5; index++) {
+  for (index = 0; index < Math.max(...pools.map(pool => pool.length)); index++) {
     f.edit((state) => {
       state.chest_info[3] = {
         ...state.chest_info[3], chest_id: '304003', complete_type: '1',

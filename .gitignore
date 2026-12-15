@@ -8,7 +8,8 @@
 /[Uu]serSettings/
 /[Mm]emoryCaptures/
 /[Rr]ecordings/
-/[Hh]eroClash_BackUpThisFolder_ButDontShipItWithYourGame/
+/*_BackUpThisFolder_ButDontShipItWithYourGame/
+/.vscode/
 
 # Unity-generated IDE files
 *.csproj
@@ -32,8 +33,14 @@
 /Server/data/
 .env
 .env.*
-/Server/.env
-/Server/.env.*
+*.env
+*.env.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+heroclash-backup-*/
+heroclash-stage-*.tar.gz
 
 # Amazon tester data and signing credentials
 /amazon.sdktester.json
@@ -41,3 +48,13 @@
 *.jks
 *.p12
 *.pem
+*.key
+*.p8
+*.keystore.meta
+*.jks.meta
+*.p12.meta
+*.pem.meta
+*.key.meta
+*.p8.meta
+*.pfx
+*.pfx.meta

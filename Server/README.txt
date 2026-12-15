@@ -2,8 +2,345 @@ LOCAL CONFIG, LOGIN, BOT RESULTS, CHESTS, HERO UPGRADES, RANKING, SHOP AND QUEST
 
 Requirements: Node.js 22.13 or newer (tested with 25.2.1).
 Uses built-in node:sqlite; an ExperimentalWarning on some Node versions is
-expected. No npm install is required.
+expected. The regular HTTP server and bot-only Dev need no npm install.
 
+ISOLATED MULTIPLAYER DEVELOPMENT (steps 1-13, local only)
+From the Unity project root:
+  node Server/bootstrap-server.cjs --dev
+
+This command binds 127.0.0.1:3100, uses Server/data/game-dev.sqlite and
+ignores the normal host, port, public URL and store settings. Do not copy
+production accounts or credentials into Dev. Use a new guest. Payments,
+rewarded ad claims and the reward callback are disabled. Stop with Ctrl+C.
+
+Editor: exit Play Mode, check Tools > HeroPocket > Use Local Dev Server
+and start IntroScene. The switch is local to this project on this machine.
+It defaults to off. Dev uses EditorPrefs and a Development cache folder;
+uncheck it to restore the original server, PlayerPrefs and cache.
+Do not edit the scene URL or the normal server config for local Dev.
+
+macOS: in File > Build Profiles switch to macOS, exit Play Mode and use
+Tools > HeroPocket > Build Local Dev macOS App. Open the newly revealed
+Builds/Development/HeroClashDev.app, not an existing release app. This
+menu forces Development Build. Regular Build / Build and Run do NOT use
+the Editor toggle. All macOS Development Builds use 127.0.0.1:3100,
+independent of the Editor toggle. Release builds keep the normal server.
+For multiple guests on one Mac, quit all copies and rebuild once. In Finder
+duplicate the NEW HeroClashDev.app and rename each copy before launching,
+e.g. HeroClashDev1.app, HeroClashDev2.app. Do not reuse old builds.
+Check the Dev badge for the app name and finish each new guest's tutorial.
+HeroClashDev.app retains the original guest and DevelopmentMac cache.
+Other names use separate preference keys and DevelopmentMac.<name> caches.
+The profile follows the .app name, not its folder or Finder alias. Copies
+with identical names share an account. Rename back to restore a profile.
+Editor Play Mode with Use Local Dev Server checked remains independent.
+Use the Android USB instructions below for a second physical device.
+
+Android: select the Android platform and store, then use
+Tools > HeroPocket > Build Local Dev APK. Install the resulting development
+APK (com.pie.heros.clash.arena.dev) alongside the normal app. Connect by
+USB with debugging enabled and run, for each device:
+  adb -s SERIAL reverse tcp:3100 tcp:3100
+Remove the mapping after testing:
+  adb -s SERIAL reverse --remove tcp:3100
+The Editor toggle is never included in player builds. Release builds cannot
+use the Dev package ID. An unavailable Dev server does not fall back to live.
+
+GET http://127.0.0.1:3100/mph_config.json returns environment=development.
+MULTIPLAYER_ENABLED defaults to false. Stop only the local Dev process
+before restarting on the same port. To enable presence from the project root:
+  npm --prefix Server ci --ignore-scripts
+  MULTIPLAYER_ENABLED=true node Server/bootstrap-server.cjs --dev
+PowerShell: set $env:MULTIPLAYER_ENABLED = 'true' before the node command.
+To turn it off, restart Dev with MULTIPLAYER_ENABLED=false. The regular
+server ignores this flag. Only enabled Dev clients can request Team Jam matches.
+
+Dev uses Socket.IO v4 on the same HTTP port, /socket.io/, WebSocket only
+(EIO=4). After check_login, emit LOGIN with {gsn, sessionid} within 10s.
+LOGIN returns {result: "success", gsn}. Authenticated clients receive
+ONLINE_COUNT {count} after joins and disconnects. LOGIN_ERROR {code, message}
+precedes disconnect on invalid/expired sessions, timeout or duplicate login.
+One socket per account; disconnect before reconnecting. Run the presence
+and matchmaking integration tests without using port 3100:
+  node --test --test-name-pattern="Dev Socket.IO" Server/game-api.test.cjs
+
+STEP 6: UNITY PRESENCE
+Start the enabled server, then enter Play Mode from IntroScene with Use
+Local Dev Server checked. Launch the local Dev APK via USB reverse as above
+using a second guest. Both should show DEV | Online: 2 in the top left.
+Leave both running for 10 minutes, close one and check the other returns
+to 1, then reconnect. Watch the server's "Socket.IO online:" logs.
+The Dev client opens a separate presence connection after HTTP login,
+not a battle room. Lobby changes and bot matches do not close it. The
+client answers Engine.IO pings and retries network failures after 2, 4
+and 8 seconds. After Offline or a rejected login, restart from IntroScene.
+Restarting with the feature disabled shows no badge and opens no socket.
+
+Team Jam and Defense assign bot names and flags from RandomNicknameTable
+once per room. Bot display names avoid collisions with the first 12 visible
+characters of other names. Internal bot IDs and Dev roster counts are unchanged.
+
+HERO TESTING (Dev Team Jam and Defense)
+  MULTIPLAYER_ENABLED=true DEFENSE_PREVIEW=true MAX_REAL_PLAYERS=6 node Server/bootstrap-server.cjs --dev
+New Dev guests start with the normal two heroes. DEV_ALL_HEROES is retired.
+Existing accounts keep previously granted heroes, levels, cards and trophies.
+All 21 heroes are released. Soldier, Magician, ET, Rockstar, Yeti, Zombie
+and Pharaoh use the same Legend tier and upgrade curves as Medusa and Clown.
+After spawn protection ends, compare Medusa's 3s slow and Spider's 1.8s
+root on both screens. Pirate and Clown can maintain three summons each;
+check placement, replacement, HP, owner kill credit and bot takeover.
+Soldier mines remain at their placement point until triggered or the match
+ends, even during respawn. After spawn protection expires, wait more than
+two seconds before stepping on a mine. Check both clients show one 480 HP
+loss per affected enemy at base level. FIRE_END retires the mine.
+Rockstar's super lands after 1 second, up to 4.5 units away. The server
+checks hero positions within radius 2 once per second for 7 pulses. Each
+pulse deals 200 damage to unshielded enemies and heals friendly heroes
+(including the caster) by up to 160 HP. Moving outside stops the effect.
+Pharaoh's super follows the caster for 4 seconds. The server checks enemy
+heroes within radius 2.7 every 0.4 seconds for up to ten 210-damage pulses.
+
+BATTLE ROYALE (mode 3, Dev realtime combat preview)
+  MULTIPLAYER_ENABLED=true BATTLE_ROYALE_PREVIEW=true MAX_REAL_PLAYERS=8 node Server/bootstrap-server.cjs --dev
+With the preview enabled, MAX_REAL_PLAYERS defaults to 8 (team queues
+remain capped at 6). Send MATCH_REQUEST with channelno 3 after LOGIN.
+The queue has its own 10-second window. At capacity or timeout, MATCH_INFO
+lists guests in arrival order, without teams, then bot profiles up to 8.
+MAX_REAL_PLAYERS=2 requires two humans; a lone player gets MATCH_TIMEOUT.
+MATCH_CANCEL, disconnect or 30 seconds without a start frees reservations.
+Mode 3 is advertised independently of Defense. MATCH_INFO assigns each
+profile a unique spawn_idx (zero-based child of the selected spawn group).
+Each Unity client loads InGameScene_BR and sends JOIN_ROOM after loading
+all heroes. Only humans count toward readiness. START sets a common start
+1.5 seconds ahead and a 150-second clock. Tap the preview banner to exit.
+Use MAX_REAL_PLAYERS=2 for a human duel with no takeover, or 1 for an
+immediate match against seven bots. For migration testing, set 3 and join
+with three different guests. The first human controls the five bots. Exit
+or disconnect that guest after START and check the next client continues
+with six bots. Repeat to leave one human with seven bots.
+
+Unity runs the existing battle AI only on the room master. Bots fight one
+another and humans, use skills, break boxes, seek nearby open potions and
+move inward as poison clouds appear. The server accepts bot and summon
+actions only from the master and resolves damage, pickups and rankings.
+After the scheduled start, leaving or disconnecting in a bot-enabled room
+hands the slot to AI. The next connected human inherits control if needed.
+Positions, HP, potion counts, shot counters, poison and match time persist.
+Eliminated heroes stay dead. If the master is eliminated, MASTER_CHANGED
+transfers the existing bots to a surviving human without adding a bot.
+Rejoining does not reclaim a slot. A departure before play, the last human leaving,
+or either player leaving a strict duel closes the room.
+
+Motion, shots and projectile contacts use HIPASS/HISYNC as in team modes.
+Each hero has a separate side; summons share only their owner's side.
+Unity reports contacts; the server handles HP, initial 5-second protection,
+regeneration, status effects, area pulses and elimination. ELIMINATED sends
+the victim's rank and survivors left. No respawn: shots and summons retire
+with the owner. Eliminated humans immediately receive LEAVE_ROOM with reason
+eliminated, personal rank, kills and reward. They can return home and queue
+again while survivors continue. The final elimination or timeout settles
+only the remaining guests. Do not submit an offline result.
+Each Map_BR_01..03 has 12 neutral boxes (IDs 1-12, 1400 HP). Keep royaleBoxes
+in multiplayer/battle-royale.cjs aligned with the prefab positions by idx_Chest.
+As in Defense, a broken box opens after 0.5 seconds and returns 25 seconds
+after pickup. Each eliminated hero drops one potion at the last server
+position, collectible after 0.2 seconds. Summons do not drop or collect.
+Only one living hero within 1.2 units gets each potion (+200 current and
+maximum HP). Death drops never respawn. A last-survivor win ends the match
+immediately, so the final drop cannot be collected.
+
+START.poison_ms lists the ten wave animation offsets in milliseconds from
+start_ms. For a 150-second game the first cloud appears at 12.375 seconds
+and subsequent clouds every 9.375 seconds. After a 2-second animation each
+wave becomes hazardous. The safe square's half-width shrinks from 19 to 3
+in steps of 2; the tenth wave covers the center (98.75 seconds).
+Only the server applies damage: heroes and summons lose 800 HP after
+more than 2 continuous seconds of exposure, repeated every 2 seconds.
+Reaching safety resets exposure. Overlapping rings do not stack. Poison
+eliminations drop the normal potion but award no kill or first kill.
+The Dev banner shows SAFE or POISON from server exposure events, current HP
+and the visible wave count. Cloud sprites can extend beyond the active zone.
+LIFE with cause=poison displays the local HP loss; the first hit is just
+over 4 seconds after a cloud appears if already inside its bounds.
+BOX_HIDE permanently removes neutral boxes 5 seconds after exposure,
+including unclaimed box potions. Loose death drops remain collectible.
+All Dev BR rooms, including strict duels, cost 1 Diamond per human. The
+server checks funds at matchmaking and debits all players atomically once
+everyone is ready. Cancellation (including a broken duel) refunds the fee.
+Leaving while alive in a bot-enabled match forfeits the fee and rewards.
+Rank payouts are committed at elimination or match end:
+2 Diamonds for first, 1 for second, none otherwise. Bots never earn rewards.
+Server standings drive XP, Trophy, weekly scores, Gold, chests and quests
+using the same tables and caps as offline BR. Return home to refresh balances.
+
+multiplayer/battle-royale.cjs tracks a roster of 2-8 heroes including bots.
+The mode table sets the maximum roster and the 150-second duration. Only
+confirmed hero eliminations count, in server order, with no respawns.
+Use the owner ID for summon kills and null for environmental deaths.
+The first credited kill earns first kill. The final survivor wins at once.
+At timeout each surviving hero ranks at the number still alive, matching
+local play (three survivors all rank third). Eliminated ranks never change.
+Run: node --test --test-name-pattern="^Battle Royale" Server/game-api.test.cjs
+
+DEFENSE (mode 2, Dev combat preview only)
+MATCH_REQUEST channelno 2 uses its own queue and deadline. A player can
+wait in only one queue. By default only Team Jam is advertised, and Defense
+JOIN_ROOM returns MATCH_ERROR 4003. To test combat with 1-6 clients:
+  MULTIPLAYER_ENABLED=true DEFENSE_PREVIEW=true MAX_REAL_PLAYERS=6 node Server/bootstrap-server.cjs --dev
+Rebuild all Dev clients, finish the tutorial and select Defense on each.
+The queue fills missing slots with hero bots after 10 seconds, even with
+one guest. At capacity it starts immediately. The exception is strict
+1v1 when MAX_REAL_PLAYERS=2 (see below).
+Each client loads InGameScene_TDB and sends JOIN_ROOM with the reserved
+map_idx. After all humans join, START confirms the map, ordered roster,
+start time and Defense duration. Check all screens show the human/bot count
+and the same map number. Move and use attacks on both clients. After the
+initial five-second shield, check both HP bars agree, including recovery
+and respawn at the original slot five seconds after death.
+Each team has four fixed turrets (TurretAi_00 through _03 for A, _04
+through _07 for B) and one main tower. The room master runs turret AI.
+Check both clients see turret fire, permanent turret destruction and the
+same main tower HP. Keep the three layouts in multiplayer/team-defense.cjs
+in sync with InGameScene_TDB spawn points. Only the server applies damage.
+After the timer starts, disconnect a guest without pressing Exit. Its hero
+stays in its slot under AI control. If the master disconnects, the next
+human controls all bots and surviving turrets. Check the roster count,
+hero HP, potions and damaged structures persist. Reconnecting does not
+reclaim the slot. The last disconnect, a disconnect before the scheduled
+start, or pressing Exit ends the room for everyone, as in Team Jam.
+Entry is free. A normal finish grants the configured Defense rewards to
+connected humans only, in the same transaction model as Team Jam. Bots,
+disconnected players and cancelled rooms receive no rewards. Check the
+team result and reward screens, then verify gold, XP, trophies, chest slots,
+weekly rank and quest progress in the lobby. The server counts wins, fixed
+turret destructions, hero kills, first kill, MVP and all potion pickups
+across respawns. Summon damage and kills count toward the owning hero.
+Both teams use 3 points per hero kill, -2 per death and 5 per full 10%
+of enemy main tower HP dealt. Ties use kills, fewer deaths, then slot order.
+The server tower rules in multiplayer/team-defense.cjs use remaining tower
+HP as scoreA and scoreB. The first destroyed tower ends play. At timeout,
+higher HP wins; equal HP is a draw. Normal Defense still uses bots.
+Each map also has six neutral boxes (1400 HP). After a box breaks, walk
+within 1.2 units to collect its potion after the 0.5-second opening animation.
+Only one living hero gets +200 current and maximum HP per potion. The bonus
+resets on hero respawn. The box returns 25 seconds after pickup. Keep box
+positions in multiplayer/team-defense.cjs aligned with Map_DB_01..03.
+Each hero death (human or bot) drops one potion at the last server position,
+regardless of potion count. After 0.2 seconds a living hero on either team
+can collect it for the same bonus. These drops do not respawn.
+
+STEP 7: TEAM JAM MATCHMAKING (server only)
+After LOGIN, send MATCH_REQUEST {gsn: string, channelno: 1, char_selection:
+number}. Finish the tutorial nickname step first. Hero ownership and levels
+come from the Dev database. Guests receive MATCH_WAITING {count, capacity,
+timeout} with the remaining seconds. Send MATCH_CANCEL to leave the queue.
+MATCH_ERROR {code, message}
+rejects invalid requests without cancelling an existing queue entry.
+
+All matched guests get identical MATCH_INFO {roomid, channelno, map_idx, userlist}.
+Even slots are team A, odd slots team B. Before start, rooms are reservations:
+cancel, disconnect or 30 seconds without a room start releases both slots and emits
+MATCH_CANCEL {roomid, reason} to remaining clients. No rewards are granted
+for cancelled reservations.
+
+STEP 8: UNITY TEAM JAM MATCHMAKING
+Restart the enabled Dev backend and rebuild both clients. Complete the
+tutorial and nickname step, then wait for Online: 2. Choose Team Jam and
+select a hero on both clients within 10 seconds. MATCH_INFO now takes
+both players directly into InGameScene_TJB.
+X while waiting cancels without starting a bot battle.
+Tutorial, other modes, disabled Dev and production keep the old behavior.
+
+STEP 9: DEV ROOM START (not gameplay synchronization)
+Each player loads the assigned map and initializes the matched roster before
+sending JOIN_ROOM {roomid, gsn, channelno: 1, map_idx}. The server acknowledges
+each join with its clock in milliseconds. After all matched guests are
+ready it sends one START with the ordered GSN list, map, play duration and
+a shared start_ms 1.5 seconds ahead. Millisecond timestamps are strings
+to avoid losing precision in Unity's float-based JSONObject parser.
+
+Check the room overlay on both devices: same room prefix and map, opposite
+teams, and timers starting together. Players spawn at opposite ends, so
+the other player may be outside the camera. Leave room or match
+expiration returns both to the lobby. A missing join cancels the
+reservation after 30 seconds.
+
+STEP 10: DEV TEAM JAM MOVEMENT AND ATTACKS
+Restart the multiplayer Dev server and rebuild the Development player.
+Move both heroes toward the center. Check turns, stops, normal attacks and
+skills on both screens. RX moves and attacks count incoming actions only.
+HIPASS relays MOVE, FIRE and FIRE_END to the active opponent without echo.
+The sender plays attacks locally. Motion updates target 20 Hz while moving.
+
+STEP 11: DEV TEAM JAM STATE
+Restart the enabled Dev server and rebuild both clients together. Move to
+the center. A gem appears near the center every 10 seconds. Walk within
+0.8 units to collect it. Both screens must show the same owner; the local
+team is blue. Hold 10 gems for 15 seconds to finish early. Losing the
+threshold resets the countdown. Otherwise the higher score at time wins.
+Check HP on both screens after shooting. After 6 seconds without firing
+or taking damage, recover 20% every 1.5 seconds. A defeated hero drops all
+gems and respawns after 5 seconds with a 5-second shield. A completed
+match opens the team results and reward screens.
+
+Unity reports positions and projectile contact (HISYNC HIT). The Dev
+server checks active shots and computes HP from the character tables,
+owns gem pickups, and broadcasts state to both clients. This is not a
+server physics simulation. Summons are visual only.
+
+STEP 12: DEV TEAM JAM 3v3 AND DISCONNECTS
+Restart the enabled Dev backend and rebuild both clients. Online counts
+human sockets only. MATCH_INFO assigns humans first, then bots. Each client
+loads all six characters; only human guests send JOIN_ROOM.
+The guest in slot 0 runs Unity AI for both teams. The server checks ownership
+of movements, attacks and contacts, and sums gems across each team.
+
+With two guests check "2P + 4 bots" and the same bot names on both screens.
+After the timer starts, quit one app or stop Editor Play Mode without
+pressing Leave room. Once the socket disconnects, the survivor should see
+"1P + 5 bots" and control passes to its AI without resetting HP or gems.
+Repeat with the other team disconnecting. Reconnecting does not reclaim
+the slot. The room closes if both disconnect. Before the scheduled start
+a disconnect cancels the room. Leave room explicitly ends the match.
+
+STEP 12.1: FLEXIBLE DEV MATCHMAKING
+Default MAX_REAL_PLAYERS=6. The first request starts a shared 10-second
+window. Joining, cancelling or disconnecting does not restart it unless
+the queue empties. At capacity the server forms a room immediately.
+Otherwise it fills empty slots with bots at timeout, even for a lone guest.
+Each side has three slots. Human counts differ by at most one; the server
+minimizes the gap in total hero tier plus HP, primary and super upgrades.
+The lobby shows queued humans/capacity. Test four distinct guests: expect
+4P + 2 bots, then 3P + 3 bots, 2P + 4 bots, 1P + 5 bots as apps disconnect.
+The other players keep their slots. Only loss of the AI host changes host.
+For strict 1v1 in Team Jam and Defense, restart the server and rebuild both clients:
+  MAX_REAL_PLAYERS=2 MULTIPLAYER_ENABLED=true DEFENSE_PREVIEW=true node Server/bootstrap-server.cjs --dev
+MAX_REAL_PLAYER=2 is also accepted. Set only one spelling or use the same
+value for both. Exactly two humans start immediately, one per team. After
+10 seconds a lone guest returns to the lobby instead of playing bots.
+Disconnecting before the finish closes the match without rewards or AI
+takeover. Defense turrets and hero summons still work normally.
+
+STEP 13: DEV TEAM JAM RESULTS AND REWARDS
+Restart the Dev server and rebuild all clients together. Team Jam entry
+is free. When all humans are ready the server registers their room IDs in
+the Dev battles table. The solo entry and result APIs reject these records.
+Only a normal finish (timer or gem countdown) pays connected humans,
+including a single human with five bots. Bots, disconnected guests and
+abandoned matches receive nothing. Leave room before the finish cancels
+the match for everyone; closing an app instead triggers the AI takeover.
+
+The server decides wins, losses and draws from team gems. MVP across both
+teams uses 3 per kill, -2 per death and 5 per held gem, then kills, fewer
+deaths, more gems and roster order. A bot MVP gets no account payout.
+The usual Team Jam reward rows, gold cap, trophy floor, chest slots, level,
+quest and weekly ranking rules apply. All eligible accounts settle in one
+SQLite transaction. The stored result is keyed by account and room ID.
+LEAVE_ROOM with reason finished carries only that guest's reward plus
+the outcome, MVP and team scores. Verify the results screen, then return
+home and check the saved balances. No client reward submission is needed.
+
+REGULAR SERVER (not isolated Dev)
 Start from the Unity project root in PowerShell:
   node .\Server\bootstrap-server.cjs
 
@@ -13,8 +350,8 @@ Open:
 
 UNITY EDITOR
 1. Open the startup scene containing LogoMgr.
-2. Enable "Use Local Bootstrap" on LogoMgr.
-3. Set "Local Bootstrap Url" to http://160.250.186.219:38500
+2. Leave Tools > HeroPocket > Use Local Dev Server unchecked.
+3. The regular client uses the Local Bootstrap Url saved in the scene.
 4. Leave "Editor Server Live" disabled to use the existing development flow.
 5. Enter Play Mode.
 
@@ -68,14 +405,13 @@ Do not delete PlayerPrefs/database to fix it: clearing client preferences
 creates a new guest account instead of repairing the existing one.
 
 BOT BATTLE RESULTS (STEP 3)
-Local Bootstrap clients always match against bots, even at level 5 or above;
-remote matchmaking is unchanged when Local Bootstrap is disabled.
+Local Bootstrap clients use bots unless explicitly opted into Dev Team Jam.
 The combat tutorial is unchanged and still finishes via user_nickupdate.
 Modes: 1 = gem team battle, 2 = team defense, 3 = Battle Royale.
 The client creates one room_id before entering and keeps it through results.
 game_entryfee registers that ID with the account, mode, hero and map, and
 deducts the table entry fee once. Team modes are currently free.
-Battle Royale currently costs 1 jewel. Insufficient balance blocks entry.
+Offline Battle Royale costs 1 jewel. Insufficient balance blocks offline entry.
 Quitting a paid battle does not refund its entry fee.
 Reusing a completed ID for a new entry or changing its identity is rejected.
 
@@ -369,7 +705,7 @@ The server reads active StoreType=0 products from JSONShopTable:
 - Category 6 / ItemType 0 / MoneyType 2: reroll daily offers, paid with jewels.
 Inactive products, unavailable heroes, other categories and real-money
 products are rejected. Price, count and currency come from the server table;
-client-supplied prices/counts are not trusted. No table balances were changed.
+client-supplied prices/counts are not trusted.
 
 Current gold offers:
   500001: 1000 gold for 20 jewels.
@@ -401,6 +737,11 @@ The tier selection follows the existing client rules:
   one rare (50%) or common (50%);
   one epic (10%) or rare (90%);
   one legendary (20%) or epic (80%).
+All nine Legends can appear in that slot (2 cards for 4900 gold).
+After the tutorial, the first card unlocks its hero without a level or
+trophy requirement. King Chest (500 jewels) gives 1-3 cards for one random
+Legend. Lucky Chest (160 jewels) has a 10% roll for 0-1, i.e. a 5% chance
+of a Legend card. Duplicate heroes receive cards, not another unlock.
 The display list is sorted by actual hero tier, then table CategoryOrder.
 Unavailable heroes are excluded; IDs do not reliably encode actual rarity.
 Each offered product can be bought once per generated list. A card purchase
@@ -823,7 +1164,63 @@ Increase the corresponding tabledata version when publishing a changed table.
 maintenance and tabledata are objects in the editable config; the server
 serializes them into JSON strings in the HTTP response for the legacy client.
 version is the minimum app version, currently 1.1.4, not a table version.
-Disable "Use Local Bootstrap" to restore the original remote download URLs.
+Use Local Bootstrap is fixed on; it is not the Dev environment switch.
+
+STEP 2: VPS SNAPSHOT AND PRIVATE STAGING
+Keep the extracted staging bundle outside the deployed tree and web root.
+Requires Node 22.13+, npm and tar. Identify the actual production project
+root first: it must contain Server/data/game.sqlite and Assets/Resources.
+Do not point this tool at a copy of the project or a Dev database.
+From the unpacked bundle, as an account with read access to production:
+  node Server/prepare-release.cjs backup /absolute/path/to/live/project
+Require BACKUP VERIFIED and check SHA256SUMS with sha256sum -c SHA256SUMS
+inside the reported private directory. The SQLite online backup is restored
+to a temporary database and checked for integrity, foreign keys and matching
+account counts. server.tar.gz holds the standard deployed runtime source,
+bootstrap config, game tables and monetization config, not service settings,
+environment secrets, node_modules or custom deployment files. Keep service
+configuration separately. Protect the snapshot as production data; retain
+an encrypted off-host copy. Never serve the backup or use it for staging.
+
+For staging, extract a fresh copy as a non-root user, not inside production.
+The bundle includes Server/.staging-bundle and the matching release tables.
+  npm ci --prefix Server --omit=dev --ignore-scripts --no-audit --no-fund
+  node Server/prepare-release.cjs stage
+Expect STAGING READY. This foreground smoke server uses the isolated Dev
+profile and its own Server/data/game-dev.sqlite, no real store or payments.
+It does not validate production TLS, IAP or update enforcement. Stop with
+Ctrl+C. For a Mac Dev client stop the Mac Dev server first, then forward
+127.0.0.1:3100 via SSH to 127.0.0.1:3100 on the VPS. Do not open that port
+publicly. No production service restart or MIN_APP_VERSION change is needed.
+
+ANDROID RELEASE 1.1.12 (version code 12) AND MANDATORY UPDATE
+1. Back up the production SQLite database with a consistent SQLite backup,
+   verify the restore on a separate host and keep the prior service build.
+   Stage the Node service and matching Assets/Resources on an isolated host.
+   Run node --test Server/bootstrap-server.test.cjs. Keep MIN_APP_VERSION
+   unset during rollout. Do not copy Dev databases or use --dev in production.
+2. Follow AndroidStores.txt to build and sign the Google Play AAB and Amazon
+   APK separately. Verify com.pie.heros.clash.arena and a higher version code
+   than any prior upload on each store. Test installs over existing accounts.
+   Check the HTTPS bootstrap/API, the 3 updated tables, lobby, purchases and
+   progress on both tracks. Do not uninstall to test updates: guest IDs are local.
+3. Publish both stores and verify the update is actually available to all
+   affected regions/devices before enforcing the shared minimum. Old clients
+   check mph_config.json.version at startup but may have a wrong store link
+   compiled in. StringTable 2 includes manual search instructions. A server
+   cannot change an old binary's link. Verify an old build before cutover.
+4. Only when ready, set MIN_APP_VERSION=1.1.12 on the production Node service
+   and restart it. Check https://heroclasharena.info/mph_config.json (version
+   must be "1.1.12"). Cold-start old and updated apps on both stores. Config
+   version gates startup; check_login rejects missing, invalid or lower
+   app_version with 4260. Clients before 1.1.12 omit this field. Existing
+   sessions are not forcibly interrupted. --dev ignores this variable.
+5. To roll back enforcement, UNSET MIN_APP_VERSION and restart. Verify the
+   prior minimum and login again. Do not set an empty value or just lower it:
+   setting any minimum requires version-aware clients. No database reset.
+This switch does NOT enable production multiplayer. Keep public release
+blocked until the deployment prerequisites and multiplayer client/server
+work below have been completed and tested.
 
 PUBLIC INTERNET DEVELOPMENT TEST (HOST 160.250.186.219)
 The test server is served over direct HTTP on TCP 38500. Build the client
@@ -878,12 +1275,13 @@ files; persist Server/data/game.sqlite and back it up. Run as a dedicated
 unprivileged service account and keep store/callback secrets out of source.
 
 IMPORTANT: this reconstructed backend uses locally stored guest identifiers,
-does not implement realtime Socket.IO, and is not production-grade account or
+supports Socket.IO only in isolated Dev, and is not production-grade account or
 anti-cheat infrastructure. Publishing the IP does not make it safe for public
 players or real-money transactions. Restrict access to a test audience until
 authentication, rate limiting, backups, monitoring and security review exist.
 
 Validation from the project root:
+  npm --prefix Server ci --ignore-scripts
   node --test .\Server\bootstrap-server.test.cjs .\Server\game-api.test.cjs .\Server\monetization.test.cjs
 
 UWP STORE AND VUNGLE (WINDOWS PC)
@@ -943,15 +1341,31 @@ the Store API access token stays on the server. Sensitive Store responses
 are redacted from the Unity HTTP logger.
 
 AMAZON APPSTORE RECEIPT VERIFICATION
+The Android launcher registers the Amazon purchasing listener in onCreate
+before the first Activity resume. Unity attaches its callbacks and loads
+the catalog after login. On a new LAT build, force-stop and reopen the game,
+then verify the first tap on a jewel pack opens Amazon checkout without
+going to Home and back.
+
 The Android Gradle template includes amazon-appstore-sdk 3.0.9. In the
-Amazon developer console, create the six active jewel consumables with the
+Amazon developer console, download AppstoreAuthenticationKey.pem from the
+app's public key page and put it at Assets/AppstoreAuthenticationKey.pem.
+The Unity Android build postprocessor copies it into the Gradle assets
+directory; the build fails if it is missing. Verify the built APK contains
+assets/AppstoreAuthenticationKey.pem before uploading it to Amazon.
+The public key is not the server's Shared Key.
+In the Amazon developer console, create the six active jewel consumables with the
 same SKUs as ShopTable (heroes.dia1.aos through heroes.dia6.aos). Configure
 the app's Amazon shared secret only on the Node host:
    AMAZON_IAP_SHARED_SECRET
 The Android client sends receipt ID, SKU and shop ID to amazon_purchase.
 It also sends the Appstore user ID returned by getUserData. Both production
 and sandbox RVS require that user ID. Set AMAZON_IAP_RVS_MODE=sandbox while
-testing with Amazon App Tester. From the project root on a test host, add
+testing with Amazon App Tester. Create Server/amazon-sandbox.env locally
+with AMAZON_IAP_RVS_MODE=sandbox and the test-only AMAZON_IAP_SHARED_SECRET.
+Keep this file out of Git. Before updating an older checkout that tracks it,
+preserve any needed test settings outside the checkout; pulling the removal
+can delete the tracked copy. From the project root on a test host, add
 --env-file=Server/amazon-sandbox.env to the existing Node startup command:
    node --env-file=Server/amazon-sandbox.env Server/bootstrap-server.cjs
 Keep the existing HOST, PORT and PUBLIC_API_URL settings for the test host.

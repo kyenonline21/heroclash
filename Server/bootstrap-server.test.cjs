@@ -4,6 +4,49 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { createBootstrapServer } = require('./bootstrap-server.cjs');
 
+test('minimum release version gates login numerically without affecting Dev or legacy rollout', async t => {
+  const previous = process.env.MIN_APP_VERSION;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MIN_APP_VERSION;
+    else process.env.MIN_APP_VERSION = previous;
+  });
+  async function launch(development) {
+    const server = createBootstrapServer({ databasePath: ':memory:', development });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const config = await (await fetch(`${url}/mph_config.json`)).json();
+    return {
+      version: config.version,
+      async login(version) {
+        const body = new URLSearchParams({ pg: 'check_login', memberId: 'guest', memberType: '1', udid: 'guest' });
+        if (version !== undefined) body.set('app_version', version);
+        return (await fetch(`${url}/mph`, { method: 'POST', body })).json();
+      },
+    };
+  }
+  process.env.MIN_APP_VERSION = '1.1';
+  assert.throws(() => createBootstrapServer({ databasePath: ':memory:' }), /MIN_APP_VERSION/);
+  process.env.MIN_APP_VERSION = '1.1.12';
+  const release = await launch(false);
+  assert.equal(release.version, '1.1.12');
+  for (const version of [undefined, 'invalid', '1.1.12-beta', '1.1.9', '1.1.11', '1.0.99']) {
+    assert.equal((await release.login(version)).data.code, '4260');
+  }
+  for (const version of ['1.1.12', '1.1.13', '1.2.0', '2.0.0']) {
+    assert.equal((await release.login(version)).result, 'success');
+  }
+  const dev = await launch(true);
+  assert.equal((await dev.login()).result, 'success');
+  delete process.env.MIN_APP_VERSION;
+  const legacy = await launch(false);
+  assert.equal(dev.version, legacy.version);
+  assert.equal((await legacy.login()).result, 'success');
+});
+
 test('legacy config and all 26 client tables are served correctly', async () => {
   const server = createBootstrapServer({ databasePath: ':memory:' });
   await new Promise((resolve, reject) => {
