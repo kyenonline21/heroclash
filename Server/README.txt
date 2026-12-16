@@ -1115,14 +1115,25 @@ does not delete the previous account in the database.
 Unknown GSNs from the old backend cannot restore old progress: a new local
 account is created for this guest identity. A GSN belonging to another local
 identity is rejected, not used to impersonate that account.
-Guest-only: memberType=1 and memberId=udid. Google/Apple account linking,
+Device login uses memberType=1 and memberId=udid. Google/Apple account linking,
 membership_switching and external identity verification are not implemented.
+Settings > Account Registration > Register links email and password to the
+current GSN, preserving the active session, progress and purchase identity.
+On another device, enter Settings after reaching the lobby, then choose
+Register > Log in. Switching replaces local access to the current guest,
+so register that guest first if its progress matters. Saves are not merged.
+The original device remains linked. Email verification and password reset
+are not supported. Use HTTPS outside loopback and never log request bodies.
+Deploy the server before the client; startup adds email_accounts and
+email_devices to the existing database. Back up the database first.
 For the current test, use Unity Editor with Editor Server Live disabled.
 Do not launch the lobby scene directly; login first to obtain a session.
 Sessions last 24 hours and survive restarts; only their hashes are stored.
 
 IMPLEMENTED FORM APIS (POST /mph)
 check_login: memberType, memberId, udid, optional gsn
+email_register: gsn, sessionid, email, password (8-128 characters)
+email_login: gsn, sessionid, email, password -> gsn and private device identity
 check_lobby: gsn, sessionid
 ranking_list: gsn, sessionid
 ranking_weekly: gsn, sessionid
@@ -1583,7 +1594,7 @@ RELEASE GATES STILL REQUIRED
 Actual signed UWP export/install, real Store products/account association,
 Vungle Windows playback/S2S verification and Store certification are not
 replaced by C# compilation or backend unit tests.
-This guest-only bot server is still a DEVELOPMENT backend. Before public
+This bot server is still a DEVELOPMENT backend. Before public
 monetized release, add secure recoverable accounts/HTTPS and financial
 operations including refund/chargeback reconciliation and support tooling.
 Do not market this integration as a production-ready payment service yet.

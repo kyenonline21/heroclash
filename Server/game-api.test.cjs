@@ -70,6 +70,35 @@ function error(response, code) {
   assert.ok(response.data.message.length > 0);
 }
 
+test('email registration keeps the current save and restores it on another device', async (t) => {
+  const app = await start();
+  t.after(() => app.close());
+  const identity = guest();
+  const first = await app.post(identity);
+  const other = await app.post(guest());
+  success(await app.post(authenticated(first, 'user_nickupdate', { nickname: 'Hero123' })));
+  const lobby = success(await app.post(authenticated(first, 'check_lobby')));
+  const credentials = { email: 'Player@example.org', password: 'test + & = password' };
+  const register = authenticated(first, 'email_register', credentials);
+  error(await app.post({ ...register, sessionid: other.data.sessionid }), '4001');
+  error(await app.post({ ...register, password: 'short' }), '4000');
+  assert.deepEqual(success(await app.post(register, true)), { gsn: first.data.gsn });
+  assert.deepEqual(success(await app.post(authenticated(first, 'check_lobby'))), lobby);
+  assert.equal(success(await app.post(identity)).email_registered, '1');
+  error(await app.post(authenticated(other, 'email_register', credentials)), '4090');
+  error(await app.post({ ...register, email: 'different@example.org' }), '4090');
+  const login = authenticated(other, 'email_login', { ...credentials, email: 'player@example.org' });
+  error(await app.post({ ...login, password: 'incorrect' }), '4003');
+  const restored = success(await app.post(login));
+  assert.equal(restored.gsn, first.data.gsn);
+  assert.notEqual(restored.device, identity.memberId);
+  error(await app.post(guest(restored.device + '0')), '4001');
+  const next = await app.post(guest(restored.device, { gsn: restored.gsn }));
+  assert.equal(success(next).google_play_account,
+    crypto.createHash('sha256').update(`google-play:${identity.memberId}`).digest('hex'));
+  assert.deepEqual(success(await app.post(authenticated(next, 'check_lobby'))), lobby);
+});
+
 test('guest -> tutorial nickname -> exact lobby and legacy string-encoded heroes', async (t) => {
   const app = await start();
   t.after(() => app.close());

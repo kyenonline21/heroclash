@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const scrypt = require('node:util').promisify(crypto.scrypt);
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -266,6 +267,16 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       member_id TEXT NOT NULL UNIQUE,
       tutorial_completed INTEGER NOT NULL DEFAULT 0,
       state_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS email_accounts (
+      gsn INTEGER PRIMARY KEY REFERENCES accounts(gsn),
+      email TEXT NOT NULL UNIQUE,
+      salt BLOB NOT NULL,
+      password_hash BLOB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS email_devices (
+      token_hash TEXT PRIMARY KEY,
+      gsn INTEGER NOT NULL REFERENCES email_accounts(gsn)
     );
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
@@ -1413,17 +1424,72 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     });
   }
 
+  const attempts = new Map();
+  let activeHashes = 0;
+
+  async function emailAccount(fields, account) {
+    const email = required(fields, 'email', 254).trim().toLowerCase();
+    const password = required(fields, 'password');
+    if (!/^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/.test(email) || password.trim().length < 8) {
+      throw new ApiError(4000, 'Enter a valid email and a password of 8 to 128 characters.');
+    }
+    const register = fields.pg === 'email_register';
+    const now = Date.now();
+    for (const [key, entry] of attempts) {
+      if (entry.until <= now) attempts.delete(key);
+    }
+    const key = register ? `register:${account.gsn}` : `login:${email}`;
+    const entry = attempts.get(key) || { count: 0, until: now + 60000 };
+    if (entry.count >= 5 || activeHashes >= 2) {
+      throw new ApiError(4290, 'Please wait a minute before trying again.');
+    }
+    entry.count++;
+    attempts.set(key, entry);
+    const existing = db.prepare('SELECT * FROM email_accounts WHERE email = ?').get(email);
+    const salt = existing?.salt ?? crypto.randomBytes(16);
+    let hash;
+    activeHashes++;
+    try {
+      hash = await scrypt(password, salt, 32, { N: 131072, r: 8, p: 1, maxmem: 160 * 1024 * 1024 });
+    } finally {
+      activeHashes--;
+    }
+    authenticatedAccount(fields);
+    if (register) {
+      const inserted = db.prepare(`INSERT INTO email_accounts (gsn, email, salt, password_hash)
+        VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(account.gsn, email, salt, hash);
+      if (!inserted.changes && !(existing?.gsn === account.gsn && crypto.timingSafeEqual(hash, existing.password_hash))) {
+        throw new ApiError(4090, 'This email or game account is already registered.');
+      }
+      return { gsn: String(account.gsn) };
+    }
+    if (!existing || !crypto.timingSafeEqual(hash, existing.password_hash)) {
+      throw new ApiError(4003, 'Incorrect email or password.');
+    }
+    attempts.delete(key);
+    // Issue a separate device identity; never return the original guest identifier.
+    const device = 'email:' + crypto.randomBytes(32).toString('hex');
+    db.prepare('INSERT INTO email_devices (token_hash, gsn) VALUES (?, ?)')
+      .run(crypto.createHash('sha256').update(device).digest('hex'), existing.gsn);
+    return { gsn: String(existing.gsn), device };
+  }
+
   function login(fields) {
     const memberId = required(fields, 'memberId');
     const udid = required(fields, 'udid');
     if (required(fields, 'memberType') !== '1') {
-    throw new ApiError(4003, 'Only local guest accounts are supported. Google/Apple login is not implemented.');
+    throw new ApiError(4003, 'Google/Apple login is not implemented.');
     }
     if (memberId !== udid) {
     throw new ApiError(4000, 'Guest memberId must equal udid.');
     }
     return transaction(() => {
-    let account = db.prepare('SELECT * FROM accounts WHERE member_id = ?').get(memberId);
+    const restored = memberId.startsWith('email:');
+    let account = restored
+      ? db.prepare(`SELECT a.* FROM accounts a JOIN email_devices d ON a.gsn = d.gsn
+          WHERE d.token_hash = ?`).get(crypto.createHash('sha256').update(memberId).digest('hex'))
+      : db.prepare('SELECT * FROM accounts WHERE member_id = ?').get(memberId);
+    if (restored && !account) throw new ApiError(4001, 'Invalid device identity.');
     if (fields.gsn && fields.gsn !== String(account?.gsn)) {
       const claimed = db.prepare('SELECT gsn FROM accounts WHERE CAST(gsn AS TEXT) = ?').get(fields.gsn);
       if (claimed) {
@@ -1449,6 +1515,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       country: 'G9',
       gsn: String(account.gsn),
       sessionid: token,
+      email_registered: db.prepare('SELECT 1 FROM email_accounts WHERE gsn = ?').get(account.gsn) ? '1' : '0',
+      ...(restored && { google_play_account: crypto.createHash('sha256').update(`google-play:${account.member_id}`).digest('hex') }),
     };
     });
   }
@@ -1480,6 +1548,9 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       requireVersion(fields.app_version);
       settleLeagueWeeks(now);
       return login(fields);
+    }
+    if (pg === 'email_register' || pg === 'email_login') {
+      return emailAccount(fields, authenticatedAccount(fields));
     }
     authenticatedAccount(fields);
     settleLeagueWeeks(now);
