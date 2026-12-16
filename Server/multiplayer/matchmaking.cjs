@@ -56,6 +56,14 @@ function balanceTeams(entries, tables) {
   return best;
 }
 
+const modeNames = { 1: 'Team Jam', 2: 'Defense', 3: 'Battle Royale' };
+
+function logRoom(room, event, reason) {
+  const ready = room.started ? '' : ` ready=${room.ready.size}/${room.members.length}`;
+  console.log(`[Match] ${modeNames[room.channelno]} ${event}: ${room.roomid}`
+    + ` humans=${room.members.length} bots=${room.bots.size}${ready}${reason ? ` reason=${reason}` : ''}`);
+}
+
 function createMatchmaking(io, api, config, tables) {
   const { match_timeout: timeoutSeconds, max_real_players: maxPlayers } = config;
   // Ctr_Chr.SetNickName displays only the first 12 characters.
@@ -74,23 +82,27 @@ function createMatchmaking(io, api, config, tables) {
     return [...queues.values()].find((queue) => queue.waiting.has(socket));
   }
 
-  function publishQueue({ waiting, timer, deadline, capacity }) {
+  function publishQueue({ channelno, waiting, timer, deadline, capacity }, reason) {
+    const timeout = waiting.size ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
+    console.log(`[Match] ${modeNames[channelno]} QUEUE waiting=${waiting.size}/${capacity}`
+      + ` remaining=${timeout}s reason=${reason}`);
     if (!waiting.size) {
       clearTimeout(timer);
       return;
     }
-    const timeout = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     for (const { socket } of waiting.values()) {
       socket.emit('MATCH_WAITING', { count: waiting.size, capacity, timeout });
     }
   }
 
-  function formRoom({ channelno, waiting, timer, capacity, slots }) {
-    clearTimeout(timer);
+  function formRoom(queue) {
+    const { channelno, waiting, capacity, slots } = queue;
     const queued = [...waiting.values()];
     const entries = channelno === 3 ? queued : balanceTeams(queued, tables);
     waiting.clear();
-    if (!config.allow_bot_fill && entries.length < capacity) {
+    const timedOut = !config.allow_bot_fill && entries.length < capacity;
+    publishQueue(queue, timedOut ? 'timeout' : 'matched');
+    if (timedOut) {
       for (const { socket } of entries) socket.emit('MATCH_TIMEOUT', {});
       return;
     }
@@ -130,7 +142,7 @@ function createMatchmaking(io, api, config, tables) {
     io.to(roomid).emit('MATCH_INFO', {
       roomid, channelno, map_idx: room.map_idx, userlist: room.profiles,
     });
-    console.log(`${['Team Jam', 'Defense', 'Battle Royale'][channelno - 1]} matched: ${roomid}`);
+    logRoom(room, 'matched');
   }
 
   function leaveRoom(room, socket, reason, receipt) {
@@ -155,6 +167,7 @@ function createMatchmaking(io, api, config, tables) {
     clearTimeout(room.timer);
     clearInterval(room.tick);
     rooms.delete(room.roomid);
+    logRoom(room, 'CLOSED', reason);
     for (const socket of room.members) {
       leaveRoom(room, socket, reason, receipts?.get(socket.data.gsn));
     }
@@ -185,6 +198,7 @@ function createMatchmaking(io, api, config, tables) {
       release(room, 'eliminated', receipts);
       return false;
     }
+    logRoom(room, 'PLAYING', 'eliminated');
     if (receipts.has(room.master)) {
       room.master = room.members[0].data.gsn;
       io.to(room.roomid).emit('HISYNC', {
@@ -226,7 +240,7 @@ function createMatchmaking(io, api, config, tables) {
       }
       waiting.set(socket, { socket, player });
       if (waiting.size === queue.capacity) formRoom(queue);
-      else publishQueue(queue);
+      else publishQueue(queue, 'joined');
     });
 
     socket.on('JOIN_ROOM', (request) => {
@@ -236,7 +250,10 @@ function createMatchmaking(io, api, config, tables) {
         return error('4003', 'Room or player does not match the reservation.');
       }
       if (!config.multiplayer_modes.includes(room.channelno)) return error('4003', 'Room mode is disabled.');
-      room.ready.add(socket.id);
+      if (!room.ready.has(socket.id)) {
+        room.ready.add(socket.id);
+        logRoom(room, 'JOIN');
+      }
       socket.emit('JOIN_ROOM', {
         roomid: room.roomid, ready: room.ready.size, server_ms: String(Date.now()),
       });
@@ -265,7 +282,7 @@ function createMatchmaking(io, api, config, tables) {
         ...(royale && { poison_ms: room.game.poisonMs }),
         start_ms: String(room.startMs), play_seconds: playSeconds,
       });
-      console.log(`${royale ? 'Battle Royale' : defense ? 'Defense' : 'Team Jam'} START: ${room.roomid}`);
+      logRoom(room, 'START');
     });
     socket.on('HIPASS', (packet) => {
       const room = rooms.get(socket.data.roomid);
@@ -314,6 +331,7 @@ function createMatchmaking(io, api, config, tables) {
       if (!room.members.length) return release(room, reason);
       if (room.master === socket.data.gsn) room.master = room.members[0].data.gsn;
       room.bots.add(socket.data.gsn);
+      logRoom(room, 'PLAYING', reason);
       io.to(room.roomid).emit('HISYNC', {
         tag: 'BOT_TAKEOVER', roomid: room.roomid, master: room.master, gsn: socket.data.gsn,
         ...room.game.botCounters(room.bots),
@@ -329,14 +347,14 @@ function createMatchmaking(io, api, config, tables) {
       const queue = queueFor(socket);
       if (!queue) return error('4003', 'Not waiting for a match.');
       queue.waiting.delete(socket);
-      publishQueue(queue);
+      publishQueue(queue, 'cancelled');
       socket.emit('MATCH_CANCEL', { reason: 'cancelled' });
     });
     socket.once('disconnect', () => {
       const queue = queueFor(socket);
       if (queue) {
         queue.waiting.delete(socket);
-        publishQueue(queue);
+        publishQueue(queue, 'disconnected');
       }
       const room = rooms.get(socket.data.roomid);
       if (room) depart(room, 'peer_disconnected');

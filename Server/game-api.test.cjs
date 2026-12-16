@@ -1153,6 +1153,7 @@ test('Battle Royale pays the last human on poison elimination without waiting fo
 });
 
 test('Battle Royale timeout fills seven bot profiles except in strict duels', { timeout: 15000 }, async t => {
+  const log = t.mock.method(console, 'log');
   await Promise.all(['2', '8'].map(async limit => {
     const app = await start(':memory:', developmentOptions({
       MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYERS: limit,
@@ -1175,6 +1176,12 @@ test('Battle Royale timeout fills seven bot profiles except in strict duels', { 
     await startRoyaleRoom(room, [{ socket, request }]);
     socket.emit('LEAVE_ROOM', { roomid: room.roomid });
     await nextEvent(socket, 'LEAVE_ROOM');
+    const lines = log.mock.calls.map(call => call.arguments[0]);
+    assert.ok(lines.some(line => line.startsWith('[Match] Battle Royale QUEUE waiting=1/8 ')));
+    assert.ok(lines.includes('[Match] Battle Royale QUEUE waiting=0/8 remaining=0s reason=matched'));
+    const joins = lines.filter(line => line.startsWith(`[Match] Battle Royale JOIN: ${room.roomid} `));
+    assert.deepEqual(joins, [`[Match] Battle Royale JOIN: ${room.roomid} humans=1 bots=7 ready=1/1`]);
+    assert.ok(lines.includes(`[Match] Battle Royale CLOSED: ${room.roomid} humans=1 bots=7 reason=left`));
   }));
 });
 

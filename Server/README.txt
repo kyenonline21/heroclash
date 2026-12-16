@@ -1246,7 +1246,14 @@ pair, host and port when multiplayer_enabled is true. A mismatched endpoint
 stops bootstrap before guest login. An absent or false flag retains bot
 matchmaking. After login, online matches use the authenticated Socket.IO v4
 connection. A connection failure does not start a second paid bot match.
-Online counts and room diagnostics are only shown in Local and Staging.
+The client shows online counts and room diagnostics only in Local and Staging.
+On the server, follow presence and matchmaking changes (including production):
+  journalctl -u heropocket -f -o cat -g 'Socket.IO online:|\[Match\]'
+QUEUE shows humans waiting per mode, capacity and seconds left at the event.
+No room ID exists until matched. JOIN shows ready humans / reserved humans;
+START and PLAYING show remaining human participants and assigned bot slots
+(not a count of surviving bots). CLOSED reports the last roster before removal.
+These are change events, not periodic snapshots. A matched queue resets to 0.
 No separate socket port or preview flags are needed. The legacy socket
 overrides apply only when multiplayer is off. By default, team queues take
 up to 6 humans and Battle Royale up to 8; bots fill after 10 seconds.
