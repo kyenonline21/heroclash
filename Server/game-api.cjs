@@ -104,11 +104,27 @@ function appVersionParts(value) {
   return value.split('.').map(Number);
 }
 
+function versionAtLeast(value, minimum) {
+  const current = appVersionParts(value);
+  if (!current) return false;
+  const difference = current.findIndex((part, i) => part !== minimum[i]);
+  return difference === -1 || current[difference] > minimum[difference];
+}
+
 function createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, googleStore, callbackSecret,
-  development, minAppVersion }) {
+  development, multiplayerEnabled, minAppVersion }) {
   const minimum = appVersionParts(minAppVersion);
   if (minAppVersion !== undefined && !minimum) {
     throw new Error('MIN_APP_VERSION must have three numeric components, e.g. 1.1.12.');
+  }
+  if (!development && multiplayerEnabled && !versionAtLeast(minAppVersion, [1, 1, 12])) {
+    throw new Error('Production multiplayer requires MIN_APP_VERSION >= 1.1.12.');
+  }
+
+  function requireVersion(version) {
+    if (minimum && !versionAtLeast(version, minimum)) {
+      throw new ApiError(4260, `Update the game to ${minAppVersion} or later.`);
+    }
   }
   const common = tables.get('CommonTable')[0];
   const characters = tables.get('CharacterTable');
@@ -254,7 +270,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
       gsn INTEGER NOT NULL REFERENCES accounts(gsn),
-      expires_at INTEGER NOT NULL
+      expires_at INTEGER NOT NULL,
+      app_version TEXT
     );
     CREATE TABLE IF NOT EXISTS battles (
       gsn INTEGER NOT NULL REFERENCES accounts(gsn),
@@ -321,6 +338,10 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     );
     CREATE INDEX IF NOT EXISTS mailbox_owner ON mailbox (gsn, post_seq);
   `);
+  // Sessions created before the cutover have no known client version.
+  if (!db.prepare('PRAGMA table_info(sessions)').all().some(column => column.name === 'app_version')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN app_version TEXT');
+  }
   // Current-week scores were only created on accepted battle results.
   db.prepare(`
     INSERT OR IGNORE INTO league_members (week_start, gsn, league_id)
@@ -1305,9 +1326,9 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   }
 
   function registerRoomBattle(roomId, modeId, mapIdx, profiles) {
-    if (!development || ![1, 2, 3].includes(modeId)
+    if (!multiplayerEnabled || ![1, 2, 3].includes(modeId)
       || (modeId !== 3 && modes.find(row => row.ModeID === modeId)?.EntryFee !== 0)) {
-      throw new Error('Unsupported Dev room.');
+      throw new Error('Unsupported multiplayer room.');
     }
     transaction(() => {
       const insert = db.prepare('INSERT INTO battles (gsn, room_id, entry_json, created_at) VALUES (?, ?, ?, ?)');
@@ -1326,27 +1347,41 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   }
 
   // Defer spend progress until the fee is final so cancelled duels cannot advance quests.
+  function closeRoyaleEntry(roomId, gsn, refund) {
+    const battle = db.prepare(`SELECT entry_json, state_json FROM battles JOIN accounts USING (gsn)
+      WHERE room_id = ? AND gsn = ? AND result_json IS NULL`).get(roomId, gsn);
+    if (!battle) return;
+    const entry = JSON.parse(battle.entry_json);
+    if (entry.multiplayer !== true || entry.identity.mode !== 3
+      || !Number.isSafeInteger(entry.fee) || entry.fee < 0) throw new Error('Invalid Battle Royale entry.');
+    const state = JSON.parse(battle.state_json);
+    if (refund) state.user_info.jewel = String(Number(state.user_info.jewel) + entry.fee);
+    else addProgress(state, 910, entry.fee);
+    saveState(gsn, state);
+    db.prepare('UPDATE battles SET result_json = ?, result_request = ? WHERE gsn = ? AND room_id = ?')
+      .run(JSON.stringify({ reason: refund ? 'refunded' : 'forfeit' }), '{}', gsn, roomId);
+  }
+
   function closeRoyaleEntries(roomId, participants, refund) {
-    if (!development) throw new Error('Multiplayer settlement is Dev only.');
+    if (!multiplayerEnabled) throw new Error('Multiplayer settlement is disabled.');
     transaction(() => {
-      for (const gsn of participants) {
-        const battle = db.prepare(`SELECT entry_json, state_json FROM battles JOIN accounts USING (gsn)
-          WHERE room_id = ? AND gsn = ? AND result_json IS NULL`).get(roomId, gsn);
-        if (!battle) continue;
-        const entry = JSON.parse(battle.entry_json);
-        if (!entry.multiplayer || entry.identity.mode !== 3) throw new Error('Invalid Battle Royale entry.');
-        const state = JSON.parse(battle.state_json);
-        if (refund) state.user_info.jewel = String(Number(state.user_info.jewel) + entry.fee);
-        else addProgress(state, 910, entry.fee);
-        saveState(gsn, state);
-        db.prepare('UPDATE battles SET result_json = ?, result_request = ? WHERE gsn = ? AND room_id = ?')
-          .run(JSON.stringify({ reason: refund ? 'refunded' : 'forfeit' }), '{}', gsn, roomId);
-      }
+      for (const gsn of participants) closeRoyaleEntry(roomId, gsn, refund);
     });
   }
 
+  function recoverRoyaleEntries() {
+    const count = transaction(() => {
+      const pending = db.prepare(`SELECT room_id, gsn FROM battles WHERE result_json IS NULL
+        AND json_type(entry_json, '$.multiplayer') = 'true'
+        AND json_extract(entry_json, '$.identity.mode') = 3`).all();
+      for (const row of pending) closeRoyaleEntry(row.room_id, row.gsn, true);
+      return pending.length;
+    });
+    if (count) console.log(`Refunded ${count} interrupted Battle Royale entries.`);
+  }
+
   function finishRoomBattle(roomId, modeId, mapIdx, profiles, participants, standings) {
-    if (!development) throw new Error('Multiplayer settlement is Dev only.');
+    if (!multiplayerEnabled) throw new Error('Multiplayer settlement is disabled.');
     const now = Date.now();
     settleLeagueWeeks(now);
     const { scoreA, scoreB, mvp, rows } = standings;
@@ -1407,8 +1442,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     const token = crypto.randomBytes(32).toString('hex');
     const hash = crypto.createHash('sha256').update(token).digest('hex');
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now.getTime());
-    db.prepare('INSERT INTO sessions (token_hash, gsn, expires_at) VALUES (?, ?, ?)')
-      .run(hash, account.gsn, now.getTime() + 86400000);
+    db.prepare('INSERT INTO sessions (token_hash, gsn, expires_at, app_version) VALUES (?, ?, ?, ?)')
+      .run(hash, account.gsn, now.getTime() + 86400000, appVersionParts(fields.app_version) ? fields.app_version : null);
     return {
       result: account.tutorial_completed ? '1' : '2',
       country: 'G9',
@@ -1423,12 +1458,13 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     const gsn = required(fields, 'gsn');
     const hash = crypto.createHash('sha256').update(token).digest('hex');
     const account = db.prepare(`
-    SELECT a.*, s.expires_at AS session_expires_at FROM accounts a JOIN sessions s ON s.gsn = a.gsn
+    SELECT a.*, s.expires_at AS session_expires_at, s.app_version FROM accounts a JOIN sessions s ON s.gsn = a.gsn
     WHERE s.token_hash = ? AND s.expires_at > ? AND CAST(a.gsn AS TEXT) = ?
     `).get(hash, Date.now(), gsn);
     if (!account) {
     throw new ApiError(4001, 'Invalid, expired or mismatched session. Log in again.');
     }
+    requireVersion(account.app_version);
     return account;
   }
 
@@ -1440,20 +1476,13 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   function dispatch(fields) {
     const now = Date.now();
     const pg = required(fields, 'pg');
-    if (pg === 'check_login' && minimum) {
-      const current = appVersionParts(fields.app_version);
-      const difference = current?.findIndex((part, i) => part !== minimum[i]);
-      if (!current || (difference !== -1 && current[difference] < minimum[difference])) {
-        throw new ApiError(4260, `Update the game to ${minAppVersion} or later.`);
-      }
-    }
-    if (pg !== 'check_login') {
-    authenticatedAccount(fields);
-    }
-    settleLeagueWeeks(now);
     if (pg === 'check_login') {
-    return login(fields);
+      requireVersion(fields.app_version);
+      settleLeagueWeeks(now);
+      return login(fields);
     }
+    authenticatedAccount(fields);
+    settleLeagueWeeks(now);
     const account = authenticatedAccount(fields);
     if (account.tutorial_completed) {
     deliverWelcome(account.gsn, now);
@@ -1624,6 +1653,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
 
   return {
     registerRoomBattle,
+    recoverRoyaleEntries,
     finishRoomBattle,
     closeRoyaleEntries,
     authenticateSocket(fields) {

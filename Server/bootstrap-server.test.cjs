@@ -54,6 +54,8 @@ test('minimum release version gates login numerically without affecting Dev or l
   }
   process.env.MIN_APP_VERSION = '1.1';
   assert.throws(() => createBootstrapServer({ databasePath: ':memory:' }), /MIN_APP_VERSION/);
+  process.env.MIN_APP_VERSION = '1.1.9';
+  assert.throws(() => createBootstrapServer({ databasePath: ':memory:', productionMultiplayer: true }), /MIN_APP_VERSION/);
   process.env.MIN_APP_VERSION = '1.1.12';
   const release = await launch(false);
   assert.equal(release.version, '1.1.12');

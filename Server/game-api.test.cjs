@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
-const { createBootstrapServer, developmentOptions } = require('./bootstrap-server.cjs');
+const { createBootstrapServer, developmentOptions, productionOptions } = require('./bootstrap-server.cjs');
 
 const project = path.join(__dirname, '..');
 const table = (name) => JSON.parse(fs.readFileSync(path.join(
@@ -305,8 +305,8 @@ test('HTTP form validation and private database routes', async (t) => {
   error(await response.json(), '4000');
 });
 
-async function battleGuest(app) {
-  const login = await app.post(guest());
+async function battleGuest(app, identity = guest()) {
+  const login = await app.post(identity);
   success(login);
   success(await app.post(authenticated(login, 'user_nickupdate', { nickname: 'BattleHero' })));
   return login;
@@ -491,8 +491,8 @@ test('Dev Socket.IO Team Jam validates guests, pairs opposite sides and releases
   assert.deepEqual(await nextEvent(a, 'MATCH_CANCEL'), { reason: 'cancelled' });
 });
 
-async function matchClient(app, nickname, channelno) {
-  const login = await app.post(guest());
+async function matchClient(app, nickname, channelno, identity = guest()) {
+  const login = await app.post(identity);
   success(await app.post(authenticated(login, 'user_nickupdate', { nickname })));
   const socket = loginSocket(app, login.data);
   await nextEvent(socket, 'LOGIN');
@@ -531,6 +531,103 @@ async function startRoyaleRoom(room, clients) {
   assert.ok(Number(start.start_ms) > Date.now());
   return Number(start.start_ms);
 }
+
+test('Production multiplayer requires opt-in, advertises WSS and preserves store and bot APIs', { timeout: 10000 }, async t => {
+  const env = { NODE_ENV: 'production', MULTIPLAYER_ENABLED: 'true' };
+  assert.throws(() => productionOptions({ MULTIPLAYER_ENABLED: 'true' }), /NODE_ENV/);
+  assert.throws(() => productionOptions({ ...env, MULTIPLAYER_ENABLED: 'yes' }), /true or false/);
+  assert.throws(() => productionOptions({ ...env, PUBLIC_API_URL: 'http://localhost/mph' }), /PUBLIC_API_URL/);
+  assert.throws(() => productionOptions({ ...env, MAX_REAL_PLAYERS: '9' }), /MAX_REAL_PLAYERS/);
+  const app = await start(':memory:', productionOptions(env));
+  t.after(() => app.close());
+  const config = await (await fetch(`${app.baseUrl}/mph_config.json`)).json();
+  assert.equal(config.environment, 'production');
+  assert.equal(config.api, 'https://heroclasharena.info/mph');
+  assert.equal(config.host, 'heroclasharena.info');
+  assert.equal(config.port, '443');
+  assert.equal(config.socket_url, 'wss://heroclasharena.info/socket.io/?EIO=4&transport=websocket');
+  assert.equal(config.multiplayer_enabled, true);
+  assert.deepEqual(config.multiplayer_modes, [1, 2, 3]);
+  assert.equal(config.allow_bot_fill, true);
+  assert.equal(config.version, '1.1.12');
+  for (const version of [undefined, '1.1.11', 'invalid']) {
+    error(await app.post(version ? guest(undefined, { app_version: version }) : guest()), '4260');
+  }
+  const login = await battleGuest(app, guest(undefined, { app_version: '1.1.12' }));
+  success(await app.post(authenticated(login, 'store_catalog')));
+  await play(app, login, battleFields());
+  for (const channel of [1, 2, 3]) {
+    const { socket, request } = await matchClient(app, `Prod${channel}`, channel, guest(undefined, { app_version: '1.1.13' }));
+    socket.emit('MATCH_REQUEST', request);
+    assert.equal((await nextEvent(socket, 'MATCH_WAITING')).capacity, channel === 3 ? 8 : 6);
+    socket.disconnect();
+  }
+});
+
+test('Production rooms settle all modes, refund a cancelled duel and preserve progress after Bot rollback',
+  { timeout: 10000 }, async t => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hero-pocket-rollout-'));
+    const db = path.join(directory, 'game.sqlite');
+    const env = { NODE_ENV: 'production', MAX_REAL_PLAYER: '2' };
+    const identity = guest();
+    let app;
+    t.after(async () => {
+      if (app) await app.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    });
+    app = await start(db, productionOptions(env));
+    assert.equal(app.io, undefined);
+    const original = await app.post(identity);
+    const old = await app.post({ ...identity, app_version: '1.1.11' });
+    const gsn = success(original).gsn;
+    assert.equal(success(old).gsn, gsn);
+    await app.close();
+    app = await start(db, productionOptions({ ...env, MULTIPLAYER_ENABLED: 'true' }));
+    for (const session of [original, old]) {
+      error(await app.post(authenticated(session, 'check_lobby')), '4260');
+      const socket = loginSocket(app, session.data);
+      assert.equal((await nextEvent(socket, 'LOGIN_ERROR')).code, '4260');
+    }
+    const a = await matchClient(app, 'HeroOne', 1, { ...identity, gsn, app_version: '1.1.12' });
+    const b = await matchClient(app, 'HeroTwo', 1, guest(undefined, { app_version: '1.1.12' }));
+    assert.equal(a.login.data.gsn, gsn);
+    const lobby = async login => success(await app.post(authenticated(login, 'check_lobby'))).user_info;
+    for (const [channelno, cancel] of [[1, false], [2, false], [3, false], [3, true]]) {
+      const matched = nextEvent(a.socket, 'MATCH_INFO');
+      for (const c of [a, b]) c.socket.emit('MATCH_REQUEST', { ...c.request, channelno });
+      const { roomid, map_idx } = await matched;
+      const before = await lobby(a.login);
+      const started = nextEvent(a.socket, 'START');
+      for (const c of [a, b]) c.socket.emit('JOIN_ROOM', { gsn: c.request.gsn, roomid, map_idx, channelno });
+      const clock = await started;
+      const result = nextEvent(a.socket, 'LEAVE_ROOM');
+      if (channelno === 3) {
+        assert.equal(Number((await lobby(a.login)).jewel), Number(before.jewel) - 1);
+        if (cancel) {
+          b.socket.disconnect();
+          assert.equal((await result).reason, 'peer_disconnected');
+          assert.equal((await lobby(a.login)).jewel, before.jewel);
+          break;
+        }
+      }
+      // Advance just the settlement tick, not the next Socket.IO heartbeat.
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      t.mock.timers.setTime(Number(clock.start_ms) + clock.play_seconds * 1000);
+      const receipt = await result;
+      t.mock.timers.reset();
+      assert.equal(receipt.reward.result, '1');
+      assert.equal((await lobby(a.login)).exp, receipt.reward.accExp);
+    }
+    const saved = await lobby(a.login);
+    await app.close();
+    app = await start(db, productionOptions({ ...env, MULTIPLAYER_ENABLED: 'false' }));
+    assert.equal(app.io, undefined);
+    const returning = await app.post({ ...identity, gsn, app_version: '1.1.12' });
+    const after = await lobby(returning);
+    assert.equal(after.exp, saved.exp);
+    assert.equal(after.jewel, saved.jewel);
+    await play(app, returning, battleFields());
+  });
 
 async function paidRoyaleDuel(t) {
   const app = await start(':memory:', developmentOptions({
@@ -605,6 +702,79 @@ test('Battle Royale starts eight solo slots and settles all tied survivors witho
     t.mock.timers.setTime(startMs + 150000);
     for (const event of await closed) checkRoyaleReceipt(event, room.roomid, 'timeout', 8, 0);
     assert.equal(Number((await lobby()).jewel), Number(before.jewel) - 1);
+  });
+
+test('Production restart refunds only interrupted online Royale entries once, even in bot fallback',
+  { timeout: 10000 }, async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'royale-restart-'));
+    const live = path.join(dir, 'live.sqlite');
+    const snapshot = path.join(dir, 'snapshot.sqlite');
+    const online = productionOptions({ NODE_ENV: 'production', MULTIPLAYER_ENABLED: 'true' });
+    let app = await start(live, online);
+    t.after(async () => {
+      await app.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const clients = [];
+    for (let i = 0; i < 8; i++) {
+      clients.push(await matchClient(app, `Hero${i}`, 3, guest(undefined, { app_version: '1.1.12' })));
+    }
+    const [eliminated, quitter, survivor] = clients;
+    const offline = battleFields(3);
+    success(await app.post(authenticated(survivor.login, 'game_entryfee', offline)));
+    const matched = nextEvent(survivor.socket, 'MATCH_INFO');
+    for (const c of clients) c.socket.emit('MATCH_REQUEST', c.request);
+    const room = await matched;
+    const { roomid } = room;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const startMs = await startRoyaleRoom(room, clients);
+    t.mock.timers.setTime(startMs + 1000);
+    for (const c of clients) {
+      const peer = c === survivor ? quitter : survivor;
+      c.socket.emit('HIPASS', { roomid, tag: 'MOVE', gsn: c.request.gsn,
+        cPos: { x: c === eliminated ? 19 : 0, y: 0, z: 1000 } });
+      await nextEvent(peer.socket, 'HIPASS');
+    }
+    const paid = nextEvent(eliminated.socket, 'LEAVE_ROOM');
+    t.mock.timers.setTime(startMs + 19100);
+    checkRoyaleReceipt(await paid, roomid, 'eliminated', 8, 0);
+    quitter.socket.emit('LEAVE_ROOM', { roomid });
+    assert.equal((await nextEvent(quitter.socket, 'LEAVE_ROOM')).reason, 'left');
+    t.mock.timers.reset();
+
+    // Capture committed data before normal socket shutdown can settle the survivors.
+    const db = new DatabaseSync(live);
+    try {
+      db.prepare('VACUUM INTO ?').run(snapshot);
+    } finally {
+      db.close();
+    }
+    await app.close();
+    function entries() {
+      const copy = new DatabaseSync(snapshot, { readOnly: true });
+      try {
+        return copy.prepare(`SELECT gsn, room_id, result_json,
+          json_extract(state_json, '$.user_info.jewel') AS jewel
+          FROM battles JOIN accounts USING (gsn) ORDER BY gsn, room_id`).all();
+      } finally {
+        copy.close();
+      }
+    }
+    const expected = entries();
+    const pending = expected.filter(row => row.room_id === roomid && row.result_json === null);
+    assert.equal(pending.length, 6);
+    assert.equal(expected.find(row => row.room_id === offline.room_id).result_json, null);
+    for (const row of pending) {
+      row.result_json = JSON.stringify({ reason: 'refunded' });
+      for (const same of expected.filter(other => other.gsn === row.gsn)) {
+        same.jewel = String(Number(same.jewel) + 1);
+      }
+    }
+    app = await start(snapshot, productionOptions({ NODE_ENV: 'production', MULTIPLAYER_ENABLED: 'false' }));
+    assert.deepEqual(entries(), expected);
+    await app.close();
+    app = await start(snapshot, online);
+    assert.deepEqual(entries(), expected);
   });
 
 test('Battle Royale duel charges once and pays server ranks after authoritative elimination',

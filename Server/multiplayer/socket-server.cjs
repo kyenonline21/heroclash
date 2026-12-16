@@ -35,7 +35,7 @@ function attachSocketServer(server, api, config, tables) {
       try {
         session = api.authenticateSocket(fields ?? {});
       } catch (error) {
-        if (error.code === '4000' || error.code === '4001') {
+        if (error.code === '4000' || error.code === '4001' || error.code === '4260') {
           reject(error.code, error.message);
         } else {
           console.error('Socket login failed:', error);

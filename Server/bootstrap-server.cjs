@@ -7,6 +7,28 @@ const { createAmazonStore } = require('./amazon-store.cjs');
 const { createGooglePlayStore } = require('./google-play-store.cjs');
 
 const devDatabase = path.join(__dirname, 'data', 'game-dev.sqlite');
+const productionHost = 'heroclasharena.info';
+
+function playerLimit(env, limit) {
+  if (env.MAX_REAL_PLAYER != null && env.MAX_REAL_PLAYERS != null && env.MAX_REAL_PLAYER !== env.MAX_REAL_PLAYERS) {
+    throw new Error('MAX_REAL_PLAYER and MAX_REAL_PLAYERS must agree.');
+  }
+  const maxRealPlayers = Number(env.MAX_REAL_PLAYERS ?? env.MAX_REAL_PLAYER ?? limit);
+  if (!Number.isInteger(maxRealPlayers) || maxRealPlayers < 1 || maxRealPlayers > limit) {
+    throw new Error(`MAX_REAL_PLAYERS must be an integer from 1 to ${limit}.`);
+  }
+  return maxRealPlayers;
+}
+
+function productionOptions(env = process.env) {
+  if (env.MULTIPLAYER_ENABLED == null || env.MULTIPLAYER_ENABLED === 'false') return {};
+  if (env.MULTIPLAYER_ENABLED !== 'true') throw new Error('MULTIPLAYER_ENABLED must be true or false.');
+  if (env.NODE_ENV !== 'production') throw new Error('Production multiplayer requires NODE_ENV=production.');
+  if (env.PUBLIC_API_URL && env.PUBLIC_API_URL !== `https://${productionHost}/mph`) {
+    throw new Error(`Production multiplayer requires PUBLIC_API_URL=https://${productionHost}/mph.`);
+  }
+  return { productionMultiplayer: true, maxRealPlayers: playerLimit(env, 8) };
+}
 
 function developmentOptions(env = process.env) {
   const flag = env.MULTIPLAYER_ENABLED ?? 'false';
@@ -18,14 +40,6 @@ function developmentOptions(env = process.env) {
   if (!['true', 'false'].includes(defensePreview)) {
     throw new Error('DEFENSE_PREVIEW must be true or false.');
   }
-  if (env.MAX_REAL_PLAYER != null && env.MAX_REAL_PLAYERS != null && env.MAX_REAL_PLAYER !== env.MAX_REAL_PLAYERS) {
-    throw new Error('MAX_REAL_PLAYER and MAX_REAL_PLAYERS must agree.');
-  }
-  const limit = royalePreview === 'true' ? 8 : 6;
-  const maxRealPlayers = Number(env.MAX_REAL_PLAYERS ?? env.MAX_REAL_PLAYER ?? limit);
-  if (!Number.isInteger(maxRealPlayers) || maxRealPlayers < 1 || maxRealPlayers > limit) {
-    throw new Error(`MAX_REAL_PLAYERS must be an integer from 1 to ${limit}.`);
-  }
   if (!['true', 'false'].includes(flag)) {
     throw new Error('MULTIPLAYER_ENABLED must be true or false.');
   }
@@ -35,14 +49,15 @@ function developmentOptions(env = process.env) {
     multiplayerEnabled: flag === 'true',
     defensePreview: defensePreview === 'true',
     royalePreview: royalePreview === 'true',
-    maxRealPlayers,
+    maxRealPlayers: playerLimit(env, royalePreview === 'true' ? 8 : 6),
   };
 }
 
 function createBootstrapServer({
   development = false,
   stagingHttps = false,
-  multiplayerEnabled = false,
+  multiplayerEnabled: devMultiplayer = false,
+  productionMultiplayer = false,
   defensePreview = false,
   royalePreview = false,
   maxRealPlayers = 6,
@@ -55,8 +70,10 @@ function createBootstrapServer({
   callbackSecret = development ? null : process.env.VUNGLE_CALLBACK_SECRET,
 } = {}) {
   if (stagingHttps && !development) throw new Error('HTTPS staging requires Development isolation.');
+  if (development && productionMultiplayer) throw new Error('Production multiplayer cannot run in Development.');
+  const multiplayerEnabled = development ? devMultiplayer : productionMultiplayer;
   const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'bootstrap-config.json'), 'utf8'));
-  const minAppVersion = development ? undefined : process.env.MIN_APP_VERSION;
+  const minAppVersion = development ? undefined : process.env.MIN_APP_VERSION ?? (productionMultiplayer ? '1.1.12' : undefined);
   if (minAppVersion !== undefined) config.version = minAppVersion;
   if (development) {
     if (databasePath !== ':memory:' && databasePath !== devDatabase) {
@@ -66,18 +83,22 @@ function createBootstrapServer({
     if (file && (!file.isFile() || file.nlink !== 1)) {
       throw new Error('Development requires a separate SQLite file.');
     }
-    config.environment = stagingHttps ? 'staging' : 'development';
-    config.host = stagingHttps ? 'staging.heroclasharena.info' : '127.0.0.1';
-    config.port = stagingHttps ? '443' : '3100';
-    if (stagingHttps) {
+  }
+  if (development || productionMultiplayer) {
+    config.environment = productionMultiplayer ? 'production' : stagingHttps ? 'staging' : 'development';
+    if (stagingHttps || productionMultiplayer) {
+      config.host = productionMultiplayer ? productionHost : 'staging.heroclasharena.info';
+      config.port = '443';
       config.api = `https://${config.host}/mph`;
       config.socket_url = `wss://${config.host}/socket.io/?EIO=4&transport=websocket`;
     } else {
+      config.host = '127.0.0.1';
+      config.port = '3100';
       config.api = 'http://127.0.0.1:3100/mph';
     }
     config.multiplayer_enabled = multiplayerEnabled;
-    config.multiplayer_modes = multiplayerEnabled && defensePreview ? [1, 2] : [1];
-    config.battle_royale_preview = multiplayerEnabled && royalePreview;
+    config.multiplayer_modes = multiplayerEnabled && (productionMultiplayer || defensePreview) ? [1, 2] : [1];
+    config.battle_royale_preview = multiplayerEnabled && (productionMultiplayer || royalePreview);
     if (config.battle_royale_preview) config.multiplayer_modes.push(3);
     config.match_timeout = 10;
     config.max_real_players = maxRealPlayers;
@@ -121,7 +142,7 @@ function createBootstrapServer({
   })));
 
   const api = createGameApi({ tables, databasePath, monetizationConfig, store, amazonStore, googleStore, callbackSecret,
-    development, minAppVersion });
+    development, multiplayerEnabled, minAppVersion });
   const server = http.createServer(async (request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname;
     let status = 200;
@@ -165,10 +186,12 @@ function createBootstrapServer({
     console.log(`${request.method} ${pathname} -> ${status}`);
   });
   server.requestTimeout = 15000;
-  if (development && multiplayerEnabled) {
+  if (multiplayerEnabled) {
     const { attachSocketServer } = require('./multiplayer/socket-server.cjs');
     server.io = attachSocketServer(server, api, config, tables);
   }
+  // Only after binding: a failed second start must not refund the live server's rooms.
+  server.once('listening', api.recoverRoyaleEntries);
   server.on('close', () => api.close());
   return server;
 }
@@ -180,7 +203,7 @@ if (require.main === module) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('PORT must be an integer between 1 and 65535.');
   }
-  const server = createBootstrapServer(development ? developmentOptions() : {});
+  const server = createBootstrapServer(development ? developmentOptions() : productionOptions());
   server.on('error', (error) => {
     console.error('Bootstrap server failed:', error);
     process.exitCode = 1;
@@ -193,9 +216,10 @@ if (require.main === module) {
       return;
     }
     console.log('Config and tables are loaded at startup. Restart after editing them.');
-    console.log('Local guest login, lobby, heroes and tutorial nickname/chest unlock are available.');
-    console.log('Database: Server\\data\\game.sqlite. Guest-only development server; do not expose publicly.');
-    console.log('Bot battle entry fees and results are available. Local clients stay in bot matchmaking.');
+    console.log('Database: Server/data/game.sqlite. Guest-only accounts.');
+    console.log(server.io ? 'Production multiplayer: Team Jam, Defense, Battle Royale (WSS via Caddy).'
+      : 'Production multiplayer disabled. Bot matchmaking only.');
+    console.log('Bot battle entry fees and results are available.');
     console.log('Chest timers/opening and hero skill upgrades are available.');
     console.log('Total/weekly ranking is available; weekly reset: Monday 00:00 UTC+7.');
     console.log('Shop: daily cards, gold/chests for jewels, paid rerolls and daily gift (00:00 UTC).');
@@ -204,8 +228,8 @@ if (require.main === module) {
     console.log('League settlement and pending league/global Top 50 reward chests are available (Monday 00:00 UTC+7).');
     console.log('Mailbox: one welcome gift (100 gold + chest 304001), no fixed 5-jewel bonus; 7-day expiry.');
     console.log('UWP Store packs and Vungle rewards require UwpMonetization.json and server credentials; disabled until configured.');
-    console.log('Gold Doubler, external accounts and Socket.IO are NOT implemented.');
+    console.log('Gold Doubler and external accounts are NOT implemented.');
   });
 }
 
-module.exports = { createBootstrapServer, developmentOptions };
+module.exports = { createBootstrapServer, developmentOptions, productionOptions };

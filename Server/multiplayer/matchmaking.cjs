@@ -170,7 +170,7 @@ function createMatchmaking(io, api, config, tables) {
     try {
       receipts = api.finishRoomBattle(room.roomid, room.channelno, room.map_idx, room.profiles, participants, room.game.standings());
     } catch (error) {
-      console.error('Dev battle settlement failed:', error);
+      console.error('Multiplayer battle settlement failed:', error);
       release(room, 'settlement_failed');
       return false;
     }
@@ -246,7 +246,7 @@ function createMatchmaking(io, api, config, tables) {
       try {
         api.registerRoomBattle(room.roomid, room.channelno, room.map_idx, room.profiles.filter((p) => !room.bots.has(p.gsn)));
       } catch (error) {
-        console.error('Dev battle registration failed:', error);
+        console.error('Multiplayer battle registration failed:', error);
         return release(room, 'registration_failed');
       }
       const playSeconds = tables.get('BattleModeTable').find((mode) => mode.ModeID === room.channelno).PlayTime;

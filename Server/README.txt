@@ -13,17 +13,25 @@ ignores the normal host, port, public URL and store settings. Do not copy
 production accounts or credentials into Dev. Use a new guest. Payments,
 rewarded ad claims and the reward callback are disabled. Stop with Ctrl+C.
 
-Editor: exit Play Mode, check Tools > HeroPocket > Use Local Dev Server
-and start IntroScene. The switch is local to this project on this machine.
-It defaults to off. Dev uses EditorPrefs and a Development cache folder;
-uncheck it to restore the original server, PlayerPrefs and cache.
+Editor: exit Play Mode, open Tools > HeroPocket > Server Environment,
+select Local Development, Staging VPS or Production, then start IntroScene.
+The selection is per project on this machine. Existing local Dev selections
+are preserved; new projects default to Production. Local and Staging use
+separate guest preferences and table caches. Production retains PlayerPrefs.
 Do not edit the scene URL or the normal server config for local Dev.
+
+Staging VPS requires the IP-restricted Caddy site and STAGING_HTTPS=true
+described below. Use Tools > HeroPocket > Build Staging APK (package
+com.pie.heros.clash.arena.staging) or Build Staging macOS App. Both are
+Development builds under Builds/Staging, independent of Editor selection.
+Expect STAGING | Online after login. HTTPS and WSS use staging.heroclasharena.info
+on port 443; no SSH tunnel or USB reverse is required. No fallback to live.
 
 macOS: in File > Build Profiles switch to macOS, exit Play Mode and use
 Tools > HeroPocket > Build Local Dev macOS App. Open the newly revealed
 Builds/Development/HeroClashDev.app, not an existing release app. This
 menu forces Development Build. Regular Build / Build and Run do NOT use
-the Editor toggle. All macOS Development Builds use 127.0.0.1:3100,
+the Editor selection. Non-Staging macOS Development Builds use 127.0.0.1:3100,
 independent of the Editor toggle. Release builds keep the normal server.
 For multiple guests on one Mac, quit all copies and rebuild once. In Finder
 duplicate the NEW HeroClashDev.app and rename each copy before launching,
@@ -33,7 +41,7 @@ HeroClashDev.app retains the original guest and DevelopmentMac cache.
 Other names use separate preference keys and DevelopmentMac.<name> caches.
 The profile follows the .app name, not its folder or Finder alias. Copies
 with identical names share an account. Rename back to restore a profile.
-Editor Play Mode with Use Local Dev Server checked remains independent.
+Editor Play Mode with Local Development selected remains independent.
 Use the Android USB instructions below for a second physical device.
 
 Android: select the Android platform and store, then use
@@ -52,8 +60,8 @@ before restarting on the same port. To enable presence from the project root:
   npm --prefix Server ci --ignore-scripts
   MULTIPLAYER_ENABLED=true node Server/bootstrap-server.cjs --dev
 PowerShell: set $env:MULTIPLAYER_ENABLED = 'true' before the node command.
-To turn it off, restart Dev with MULTIPLAYER_ENABLED=false. The regular
-server ignores this flag. Only enabled Dev clients can request Team Jam matches.
+To turn it off, restart Dev with MULTIPLAYER_ENABLED=false. For the separate
+non-Dev opt-in see PRODUCTION MULTIPLAYER below.
 
 Dev uses Socket.IO v4 on the same HTTP port, /socket.io/, WebSocket only
 (EIO=4). After check_login, emit LOGIN with {gsn, sessionid} within 10s.
@@ -65,8 +73,8 @@ and matchmaking integration tests without using port 3100:
   node --test --test-name-pattern="Dev Socket.IO" Server/game-api.test.cjs
 
 STEP 6: UNITY PRESENCE
-Start the enabled server, then enter Play Mode from IntroScene with Use
-Local Dev Server checked. Launch the local Dev APK via USB reverse as above
+Start the enabled server, then enter Play Mode from IntroScene with Local
+Development selected. Launch the local Dev APK via USB reverse as above
 using a second guest. Both should show DEV | Online: 2 in the top left.
 Leave both running for 10 minutes, close one and check the other returns
 to 1, then reconnect. Watch the server's "Socket.IO online:" logs.
@@ -182,7 +190,7 @@ At timeout each surviving hero ranks at the number still alive, matching
 local play (three survivors all rank third). Eliminated ranks never change.
 Run: node --test --test-name-pattern="^Battle Royale" Server/game-api.test.cjs
 
-DEFENSE (mode 2, Dev combat preview only)
+DEFENSE (mode 2, Dev combat preview)
 MATCH_REQUEST channelno 2 uses its own queue and deadline. A player can
 wait in only one queue. By default only Team Jam is advertised, and Defense
 JOIN_ROOM returns MATCH_ERROR 4003. To test combat with 1-6 clients:
@@ -249,7 +257,7 @@ tutorial and nickname step, then wait for Online: 2. Choose Team Jam and
 select a hero on both clients within 10 seconds. MATCH_INFO now takes
 both players directly into InGameScene_TJB.
 X while waiting cancels without starting a bot battle.
-Tutorial, other modes, disabled Dev and production keep the old behavior.
+Tutorial, disabled Dev and production without multiplayer keep the old behavior.
 
 STEP 9: DEV ROOM START (not gameplay synchronization)
 Each player loads the assigned map and initializes the matched roster before
@@ -350,7 +358,7 @@ Open:
 
 UNITY EDITOR
 1. Open the startup scene containing LogoMgr.
-2. Leave Tools > HeroPocket > Use Local Dev Server unchecked.
+2. Select Tools > HeroPocket > Server Environment > Production.
 3. The regular client uses the Local Bootstrap Url saved in the scene.
 4. Leave "Editor Server Live" disabled to use the existing development flow.
 5. Enter Play Mode.
@@ -1202,12 +1210,52 @@ using WSS on port 443. Local-only Unity clients reject this profile. Unset
 STAGING_HTTPS and restart staging to return to the SSH tunnel profile.
 Neither --dev nor production reads this setting.
 
+PRODUCTION MULTIPLAYER (server opt-in, off by default)
+Do not enable on live until the Release client, legacy compatibility,
+account protection, load, payments, backup and rollback have been verified.
+Install runtime dependencies in the candidate release before switching:
+  npm ci --prefix Server --omit=dev --ignore-scripts --no-audit --no-fund
+Use the regular node Server/bootstrap-server.cjs entry point, never --dev
+or prepare-release.cjs stage. Keep the existing database and store settings.
+For the heroclasharena.info Caddy site, proxy HTTPS and WebSocket upgrades
+to the same private listener. Expected service environment when enabled:
+  NODE_ENV=production
+  HOST=127.0.0.1
+  PORT=38500
+  PUBLIC_API_URL=https://heroclasharena.info/mph
+  MULTIPLAYER_ENABLED=true
+  MIN_APP_VERSION=1.1.12
+Online production enforces at least 1.1.12 even if MIN_APP_VERSION is
+absent. A lower or malformed override prevents startup. Set it explicitly
+so disabling multiplayer does not also disable mandatory updates. Expect
+environment=production, multiplayer_enabled=true, modes [1,2,3]
+and socket_url=wss://heroclasharena.info/socket.io/?EIO=4&transport=websocket.
+Unity Release and the Editor Production profile require this exact HTTPS/WSS
+pair, host and port when multiplayer_enabled is true. A mismatched endpoint
+stops bootstrap before guest login. An absent or false flag retains bot
+matchmaking. After login, online matches use the authenticated Socket.IO v4
+connection. A connection failure does not start a second paid bot match.
+Online counts and room diagnostics are only shown in Local and Staging.
+No separate socket port or preview flags are needed. The legacy socket
+overrides apply only when multiplayer is off. By default, team queues take
+up to 6 humans and Battle Royale up to 8; bots fill after 10 seconds.
+MAX_REAL_PLAYERS=2 is strict 1v1 without bots, not the normal release setting.
+Run one Node process for these in-memory queues and rooms. Wait for active
+matches to finish before restarting; interrupted rooms are not resumed and
+pending online Battle Royale fees are refunded on startup. To return to bots,
+set MULTIPLAYER_ENABLED=false or unset it, restart the service and refresh
+clients. The legacy bootstrap omits multiplayer fields. This does not
+restore an older database, revert table changes or change version policy.
+
 ANDROID RELEASE 1.1.12 (version code 12) AND MANDATORY UPDATE
-1. Back up the production SQLite database with a consistent SQLite backup,
-   verify the restore on a separate host and keep the prior service build.
-   Stage the Node service and matching Assets/Resources on an isolated host.
-   Run node --test Server/bootstrap-server.test.cjs. Keep MIN_APP_VERSION
-   unset during rollout. Do not copy Dev databases or use --dev in production.
+1. Keep the old production process, startup configuration and 14-hero tables
+   in service until BOTH stores have released 1.1.12. Prepare the candidate
+   with its matching Assets/Resources and dependencies in a separate folder.
+   Do not point systemd at it early: an automatic restart could switch users
+   before the stores are ready. The new tables contain all 21 heroes even
+   with multiplayer disabled. Early updaters play bots on the old service.
+   Run node --test Server/bootstrap-server.test.cjs Server/game-api.test.cjs
+   on the development checkout. Never use --dev or a Dev DB in production.
 2. Follow AndroidStores.txt to build and sign the Google Play AAB and Amazon
    APK separately. Verify com.pie.heros.clash.arena and a higher version code
    than any prior upload on each store. Test installs over existing accounts.
@@ -1218,18 +1266,35 @@ ANDROID RELEASE 1.1.12 (version code 12) AND MANDATORY UPDATE
    check mph_config.json.version at startup but may have a wrong store link
    compiled in. StringTable 2 includes manual search instructions. A server
    cannot change an old binary's link. Verify an old build before cutover.
-4. Only when ready, set MIN_APP_VERSION=1.1.12 on the production Node service
-   and restart it. Check https://heroclasharena.info/mph_config.json (version
-   must be "1.1.12"). Cold-start old and updated apps on both stores. Config
-   version gates startup; check_login rejects missing, invalid or lower
-   app_version with 4260. Clients before 1.1.12 omit this field. Existing
-   sessions are not forcibly interrupted. --dev ignores this variable.
-5. To roll back enforcement, UNSET MIN_APP_VERSION and restart. Verify the
-   prior minimum and login again. Do not set an empty value or just lower it:
-   setting any minimum requires version-aware clients. No database reset.
-This switch does NOT enable production multiplayer. Keep public release
-blocked until the deployment prerequisites and multiplayer client/server
-work below have been completed and tested.
+4. Schedule a quiet window; let battles and purchases finish first. Back up
+   the live SQLite database, verify a separate restore and retain the old
+   service build and settings. Install the candidate and the environment
+   above, preserving the SAME Server/data/game.sqlite and store settings.
+   Verify the service user can access that file before starting (a missing
+   file creates an empty database). If the unit changed, run systemctl
+   daemon-reload. Only then run systemctl restart heropocket once. This is
+   a manual cutover, not automatic store detection. Do not restart Staging.
+5. Verify https://heroclasharena.info/mph_config.json, minimum 1.1.12, WSS,
+   all three modes and Character/Shop/String versions 2. Cold-start both
+   stores' builds. Startup adds nullable sessions.app_version to old SQLite
+   databases. Missing, malformed or outdated versions get 4260 at login
+   and on authenticated API/socket calls. Sessions from the old server lack
+   version data even for early updaters: restart the app to sign in again.
+   Existing accounts are not deleted. The version is not proof of identity.
+6. For bot fallback keep MIN_APP_VERSION=1.1.12 and disable multiplayer.
+   Unsetting the minimum alone does NOT remove the online version floor.
+   Do not reopen old clients after new heroes or offers have been granted
+   without reconciling that data. Never overwrite live progress on rollback.
+
+INTERRUPTED ONLINE MATCHES
+Run only ONE server per SQLite database, never overlapping workers or ports.
+Queues and matches do not resume after restart. After binding, this build
+refunds the stored Diamond fee for each unresolved online Battle Royale
+entry, including when restarting in bot fallback. Balance and refund receipt
+commit together. Completed results, recorded forfeits, offline battles and
+team entries are not refunded. No interrupted-match rewards are generated.
+An ordinary player disconnect still follows the existing room rules.
+Drain matches before planned maintenance; older builds lack this recovery.
 
 PUBLIC INTERNET DEVELOPMENT TEST (HOST 160.250.186.219)
 The test server is served over direct HTTP on TCP 38500. Build the client
@@ -1257,14 +1322,14 @@ Enable Development Build when testing a phone build over local HTTP.
 Release builds still require HTTPS (and later WSS for realtime).
 Do not expose this development server to the public Internet. Guest identity
 is a locally stored identifier, not production-grade account authentication.
-Socket.IO port 38800 is only advertised; no realtime service is running yet.
+In bot-only mode port 38800 is only advertised; no realtime service runs.
 
 DEPLOYMENT PREPARATION (HOST 160.250.186.219)
 The server can now advertise deployment endpoints through environment variables
 without changing the local development config:
    PUBLIC_API_URL     API URL placed in /mph_config.json
-   PUBLIC_SOCKET_HOST host placed in /mph_config.json (Socket.IO is not running)
-   PUBLIC_SOCKET_PORT port placed in /mph_config.json (Socket.IO is not running)
+   PUBLIC_SOCKET_HOST legacy host in bot-only mode
+   PUBLIC_SOCKET_PORT legacy port in bot-only mode
    HOST               address Node binds to; use 127.0.0.1 behind a proxy
    PORT               Node listen port; default 38500
 
@@ -1284,7 +1349,7 @@ files; persist Server/data/game.sqlite and back it up. Run as a dedicated
 unprivileged service account and keep store/callback secrets out of source.
 
 IMPORTANT: this reconstructed backend uses locally stored guest identifiers,
-supports Socket.IO only in isolated Dev, and is not production-grade account or
+supports opt-in Socket.IO, and is not production-grade account or
 anti-cheat infrastructure. Publishing the IP does not make it safe for public
 players or real-money transactions. Restrict access to a test audience until
 authentication, rate limiting, backups, monitoring and security review exist.
