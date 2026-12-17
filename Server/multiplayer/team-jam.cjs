@@ -38,13 +38,14 @@ function battlePlayer(profile, tables, slot) {
 function createCombat(profiles, tables, start, end, emit, { defense, royale, spawns, potions = defense?.potions } = {}) {
   const withGems = !defense && !royale;
   const maxX = royale ? 21 : 11;
+  let nextDeadline = end;
   const players = profiles.map((profile, slot) => battlePlayer(profile, tables, slot));
   if (royale) {
     for (const player of players) {
       player.side = player.slot;
       const [x, y] = spawns[profiles[player.slot].spawn_idx];
       player.position = { x, y };
-      royale.trackExposure(player, start);
+      trackExposure(player, start);
     }
     for (const box of potions.boxes) {
       box.disableAt = royale.poisonAt(box.position.x, box.position.y + 0.1, 0.6) + 5000;
@@ -53,12 +54,24 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
   const actors = defense ? [...players, ...defense.turrets] : players;
   const targets = [...actors, ...(defense?.bases ?? []), ...(potions?.boxes ?? [])];
   const summons = new Map();
+  const tickActors = [];
   const summonOwner = (gsn) => summons.get(gsn)?.owner.gsn;
   const gems = new Map();
   let nextId = 0;
   let nextSpawn = start + 100;
   let countdown = 0;
   let firstKill;
+
+  // A position change must not move a player out of damage already due.
+  function movementNeedsTick(now) {
+    return now >= nextDeadline || (countdown !== 0 && now >= countdown);
+  }
+
+  function trackExposure(actor, now) {
+    royale.trackExposure(actor, now);
+    // Poison damage uses a strict > comparison with integer millisecond timestamps.
+    nextDeadline = Math.min(nextDeadline, actor.poisonSince + 2001);
+  }
 
   function score() {
     let scoreA = 0;
@@ -112,6 +125,7 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     attacker.kills++;
     if (!attacker.turret) firstKill ??= attacker.gsn;
     player.respawnAt = now + 5000;
+    nextDeadline = Math.min(nextDeadline, player.respawnAt);
     for (const [key, shot] of player.shots) {
       if (!shot.attack.mine) player.shots.delete(key);
     }
@@ -138,9 +152,13 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     unit.owner = owner;
     unit.side = owner.side;
     unit.position = { x: dPos.x, y: dPos.y };
-    royale?.trackExposure(unit, now);
+    if (royale) trackExposure(unit, now);
     summons.set(unit.gsn, unit);
     return true;
+  }
+
+  function inBounds(position) {
+    return Math.abs(position.x) <= maxX && Math.abs(position.y) <= 21;
   }
 
   function action(packet, now) {
@@ -154,7 +172,7 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
       player.shots.delete(`${wID}:${idx}`);
       return true;
     }
-    if (Math.abs(cPos.x) > maxX || Math.abs(cPos.y) > 21) return false;
+    if (!inBounds(cPos)) return false;
     if (tag === 'FIRE') {
       const attack = player.attacks[wID];
       if (idx <= (player.lastShot || 0)) return false;
@@ -174,6 +192,7 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
         area = { x: cPos.x + dx * scale, y: cPos.y + dy * scale, next: now + travel, until: now + travel + attack.duration };
       }
       player.lastShot = idx + attack.count - 1;
+      if (area) nextDeadline = Math.min(nextDeadline, area.next);
       player.recoverAt = now + 6000;
       for (let i = 0; !attack.summon && i < attack.count; i++) {
         // A placed mine waits for contact; Unity sends FIRE_END when it returns to the pool.
@@ -184,7 +203,7 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     if (!player.turret && !player.owner) player.position = cPos;
     if (royale) {
       if (player.owner) player.facing = cPos.z;
-      royale.trackExposure(player, now);
+      trackExposure(player, now);
     }
     return true;
   }
@@ -245,12 +264,19 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     }
   }
 
+  function outcome(now) {
+    if (royale) return royale.tick(now);
+    if (defense) return defense.towers.tick(now);
+    if (now >= end || (countdown && now >= countdown)) return score();
+  }
+
   function tick(now) {
     if (now < start) return;
+    const result = outcome(now);
+    if (result) return result;
+    nextDeadline = end;
     if (royale) {
-      const result = royale.tick(now);
-      if (result) return result;
-      for (const actor of [...players, ...summons.values()]) {
+      for (const actor of actorsForTick()) {
         if (!actor.hp || (actor.owner && !actor.owner.hp)) continue;
         const exposed = now >= actor.poisonSince;
         if (!actor.owner && exposed !== Boolean(actor.exposed)) {
@@ -263,21 +289,20 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
           const finished = royale.tick(now);
           if (finished) return finished;
         }
+        if (actor.hp) nextDeadline = Math.min(nextDeadline, actor.poisonSince + 2001);
       }
-    } else if (defense) {
-      const result = defense.towers.tick(now);
-      if (result) return result;
-    } else if (now >= end || (countdown && now >= countdown)) return score();
+    }
     potions?.updatePotions(players, now, emit);
     if (withGems && now >= nextSpawn) {
       spawn(Math.random() * 3 - 1.5, Math.random() * 3 - 1.5, now);
       nextSpawn += 10000;
     }
-    for (const player of [...actors, ...summons.values()]) {
+    for (const player of actorsForTick()) {
       for (const [key, shot] of player.shots) {
         if (now >= shot.expires) player.shots.delete(key);
         else if (shot.area) {
           pulseArea(player, shot, now);
+          if (shot.area.next < shot.area.until) nextDeadline = Math.min(nextDeadline, shot.area.next);
           const result = royale?.tick(now);
           if (result) return result;
         }
@@ -291,11 +316,15 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
         player.shieldUntil = now + 5000;
         emit({ tag: 'RESPAWN', gsn: player.gsn, spawn: player.slot });
       }
-      if (!player.hp) continue;
+      if (!player.hp) {
+        if (!royale) nextDeadline = Math.min(nextDeadline, player.respawnAt);
+        continue;
+      }
       if (player.hp < player.maxHp && now >= player.recoverAt) {
         life(player, player.maxHp * 0.2, now);
         player.recoverAt = now + 1500;
       }
+
       if (!withGems || !player.position) continue;
       for (const [objID, gem] of gems) {
         if (now < gem.ready || Math.hypot(player.position.x - gem.x, player.position.y - gem.y) > 0.8) continue;
@@ -306,6 +335,16 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
         updateScore(now);
       }
     }
+  }
+
+  // Summons can disappear during a pulse. Keep the original iteration order
+  // without allocating a fresh snapshot on every pass.
+  function actorsForTick() {
+    tickActors.length = 0;
+    if (!summons.size) return actors;
+    for (const actor of actors) tickActors.push(actor);
+    for (const unit of summons.values()) tickActors.push(unit);
+    return tickActors;
   }
 
   function botCounters(bots) {
@@ -333,7 +372,7 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     return { ...(defense ? defense.towers.score() : score()), mvp, rows };
   }
 
-  return { action, contact, tick, botCounters, summonOwner, standings, towerHp: defense?.maxHp,
+  return { action, contact, tick, outcome, movementNeedsTick, inBounds, botCounters, summonOwner, standings, towerHp: defense?.maxHp,
     poisonMs: royale?.poisonMs, isAlive: royale?.isAlive };
 }
 

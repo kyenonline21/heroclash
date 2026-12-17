@@ -1,6 +1,7 @@
 const { randomInt, randomUUID } = require('node:crypto');
 const { createTeamJam, createDefenseCombat, createRoyaleCombat } = require('./team-jam.cjs');
 const { royaleSpawns } = require('./battle-royale.cjs');
+const simulationMs = 50;
 
 function vector(value) {
   if (!value || ![value.x, value.y, value.z].every((n) => Number.isFinite(n) && Math.abs(n) <= 1000)) return null;
@@ -15,13 +16,39 @@ function controlsActor(room, sender, actor) {
   return room.bots.has(owner) || (room.channelno === 2 && /^TurretAi_0[0-7]$/.test(actor));
 }
 
+function movePosition(value) {
+  const position = vector(value);
+  if (!position || (position.z !== 1000 && (position.z < 0 || position.z > 360))) return null;
+  return position;
+}
+
+function moveBatch(packet, sender, room, now) {
+  if (!room.moveBatch || !Array.isArray(packet.moves) || !packet.moves.length
+      || packet.moves.length > room.profiles.length) return null;
+  const moves = [];
+  const seen = new Set();
+  for (const entry of packet.moves) {
+    const gsn = entry?.gsn;
+    if (seen.has(gsn) || (gsn !== sender && !(sender === room.master && room.bots.has(gsn)))) return null;
+    const cPos = movePosition(entry.cPos);
+    if (!cPos || !room.game.inBounds(cPos)) return null;
+    seen.add(gsn);
+    moves.push({ gsn, cPos });
+  }
+  // Validate the entire batch before applying it. A death in flight only
+  // invalidates that hero's sample, not the other living actors.
+  const accepted = moves.filter(move => room.game.action({ tag: 'MOVE', ...move }, now));
+  if (!accepted.length) return null;
+  return { tag: 'MOVE_BATCH', roomid: room.roomid, sender, moves: accepted };
+}
+
 function playerAction(packet, sender, room) {
   const { tag, gsn, roomid, idx, wID } = packet;
   if (!controlsActor(room, sender, gsn)) return null;
   const action = { tag, roomid, gsn, sender };
   if (tag === 'MOVE') {
-    const cPos = vector(packet.cPos);
-    if (!cPos || (cPos.z !== 1000 && (cPos.z < 0 || cPos.z > 360))) return null;
+    const cPos = movePosition(packet.cPos);
+    if (!cPos) return null;
     return { ...action, cPos };
   }
   if (!Number.isSafeInteger(idx) || idx < 1 || idx > 2147483647 || (wID !== 0 && wID !== 1)) return null;
@@ -98,6 +125,16 @@ function createMatchmaking(io, api, config, tables) {
   function formRoom(queue) {
     const { channelno, waiting, capacity, slots } = queue;
     const queued = [...waiting.values()];
+    if (config.allow_bot_fill && queued.length === 1 && queued[0].localBots) {
+      const { socket, player } = queued[0];
+      waiting.clear();
+      publishQueue(queue, 'solo');
+      const map_idx = randomInt(3);
+      const roomid = api.reserveSolo(player.gsn, channelno, player.char_id, map_idx);
+      console.log(`[Match] ${modeNames[channelno]} SOLO: ${roomid} humans=1 bots=${slots - 1}`);
+      socket.emit('MATCH_SOLO', { roomid, channelno, map_idx });
+      return;
+    }
     const entries = channelno === 3 ? queued : balanceTeams(queued, tables);
     waiting.clear();
     const timedOut = !config.allow_bot_fill && entries.length < capacity;
@@ -127,6 +164,7 @@ function createMatchmaking(io, api, config, tables) {
     const room = {
       roomid, channelno, members, map_idx: randomInt(3), ready: new Set(), started: false,
       profiles, bots, master: profiles[0].gsn,
+      moveBatch: entries.every(entry => entry.moveBatch),
       timer: setTimeout(() => release(room, 'room_timeout'), 30000),
     };
     if (channelno === 3) {
@@ -174,10 +212,14 @@ function createMatchmaking(io, api, config, tables) {
   }
 
   function advance(room, now) {
-    const result = room.game.tick(now);
+    if (now < room.startMs) return true;
+    return settle(room, room.game.tick(now));
+  }
+
+  function settle(room, result) {
     if (!result && room.channelno !== 3) return true;
+    if (!result && !room.members.some(socket => socket.connected && !room.game.isAlive(socket.data.gsn))) return true;
     const settled = room.members.filter(socket => socket.connected && (result || !room.game.isAlive(socket.data.gsn)));
-    if (!result && !settled.length) return true;
     const participants = settled.map(socket => socket.data.gsn);
     let receipts;
     try {
@@ -238,7 +280,7 @@ function createMatchmaking(io, api, config, tables) {
         queue.deadline = Date.now() + timeoutSeconds * 1000;
         queue.timer = setTimeout(formRoom, timeoutSeconds * 1000, queue);
       }
-      waiting.set(socket, { socket, player });
+      waiting.set(socket, { socket, player, localBots: request.local_bots === true, moveBatch: request.move_batch === true });
       if (waiting.size === queue.capacity) formRoom(queue);
       else publishQueue(queue, 'joined');
     });
@@ -274,10 +316,11 @@ function createMatchmaking(io, api, config, tables) {
       const createGame = royale ? createRoyaleCombat : defense ? createDefenseCombat : createTeamJam;
       room.game = createGame(room.profiles, tables, room.startMs, room.startMs + playSeconds * 1000,
         (event) => io.to(room.roomid).emit('HISYNC', { roomid: room.roomid, ...event }), room.map_idx);
-      room.tick = setInterval(() => advance(room, Date.now()), 100);
+      room.tick = setInterval(() => advance(room, Date.now()), simulationMs);
       io.to(room.roomid).emit('START', {
         roomid: room.roomid, map_idx: room.map_idx, userlist: room.profiles.map((player) => player.gsn),
         master: room.master, channelno: room.channelno,
+        ...(room.moveBatch && { move_batch: true }),
         ...(defense && { tower_hp: room.game.towerHp }),
         ...(royale && { poison_ms: room.game.poisonMs }),
         start_ms: String(room.startMs), play_seconds: playSeconds,
@@ -287,12 +330,16 @@ function createMatchmaking(io, api, config, tables) {
     socket.on('HIPASS', (packet) => {
       const room = rooms.get(socket.data.roomid);
       const now = Date.now();
-      if (!room?.started || packet?.roomid !== room.roomid
-          || now < room.startMs || !advance(room, now) || socket.data.roomid !== room.roomid) {
+      if (!room?.started || packet?.roomid !== room.roomid || now < room.startMs) {
         return socket.emit('HIPASS_ERROR', { code: '4003', message: 'Room is not active.' });
       }
-      const action = playerAction(packet, socket.data.gsn, room);
-      if (!action || !room.game.action(action, now)) {
+      const needsTick = packet.tag === 'FIRE' || room.game.movementNeedsTick(now);
+      if (needsTick && (!advance(room, now) || socket.data.roomid !== room.roomid)) {
+        return socket.emit('HIPASS_ERROR', { code: '4003', message: 'Room is not active.' });
+      }
+      const batch = packet.tag === 'MOVE_BATCH';
+      const action = batch ? moveBatch(packet, socket.data.gsn, room, now) : playerAction(packet, socket.data.gsn, room);
+      if (!action || (!batch && !room.game.action(action, now))) {
         return socket.emit('HIPASS_ERROR', { code: '4000', message: 'Invalid battle action.' });
       }
       socket.to(room.roomid).emit('HIPASS', action);
@@ -306,7 +353,9 @@ function createMatchmaking(io, api, config, tables) {
           || !controlsActor(room, socket.data.gsn, actor) || !room.game.contact(actor, packet, now)) {
         return socket.emit('HISYNC_ERROR', { message: 'Contact rejected or no longer active.' });
       }
-      if (room.channelno === 3 || (room.channelno === 2 && packet.gsn.startsWith('tower-'))) advance(room, now);
+      if (room.channelno === 3 || (room.channelno === 2 && packet.gsn.startsWith('tower-'))) {
+        settle(room, room.game.outcome(now));
+      }
     });
     function depart(room, reason) {
       const now = Date.now();

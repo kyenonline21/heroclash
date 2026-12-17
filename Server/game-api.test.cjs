@@ -556,6 +556,7 @@ async function startRoyaleRoom(room, clients) {
   assert.equal(startCount, 1);
   for (const other of others) assert.deepEqual(other, start);
   assert.deepEqual(start, { ...join, userlist: ids, master: ids[0], play_seconds: 150, start_ms: start.start_ms,
+    ...(clients.every(c => c.request.move_batch) && { move_batch: true }),
     poison_ms: [12375, 21750, 31125, 40500, 49875, 59250, 68625, 78000, 87375, 96750] });
   assert.ok(Number(start.start_ms) > Date.now());
   return Number(start.start_ms);
@@ -980,6 +981,59 @@ test('Battle Royale refunds both entries and rolls back the first reward if the 
     assert.deepEqual(await Promise.all(clients.map(lobby)), before);
   });
 
+test('MOVE_BATCH relays a single validated snapshot per sample and follows Royale bot ownership', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({
+    MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYERS: '3',
+  }));
+  t.after(() => app.close());
+  const clients = [];
+  for (const name of ['Master', 'Next', 'Peer']) {
+    const client = await matchClient(app, name, 3);
+    client.request.move_batch = true;
+    clients.push(client);
+  }
+  const [a, b, c] = clients.map(client => client.socket);
+  const [owner, next, peer] = clients.map(client => client.request.gsn);
+  const matched = nextEvent(a, 'MATCH_INFO');
+  for (const client of clients) {
+    client.socket.emit('MATCH_REQUEST', client.request);
+    if (client.socket !== c) await nextEvent(client.socket, 'MATCH_WAITING');
+  }
+  const room = await matched;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const startMs = await startRoyaleRoom(room, clients);
+  const batch = { tag: 'MOVE_BATCH', roomid: room.roomid };
+  const received = [[], [], []];
+  clients.forEach(({ socket }, i) => socket.on('HIPASS', data => received[i].push(data)));
+  const move = (gsn, x) => ({ gsn, cPos: { x, y: 0, z: x === 0 ? 1000 : 90 } });
+  const bot = move('bot-3', 0);
+  a.emit('HIPASS', { ...batch, moves: [bot] });
+  assert.equal((await nextEvent(a, 'HIPASS_ERROR')).code, '4003');
+  for (let i = 0; i < 20; i++) {
+    t.mock.timers.setTime(startMs + 5000 + i * 50);
+    const moves = [move(owner, 0), ...room.userlist.slice(3).map(p => move(p.gsn, i / 10))];
+    const relays = Promise.all([b, c].map(socket => nextEvent(socket, 'HIPASS')));
+    a.emit('HIPASS', { ...batch, sender: peer, moves });
+    for (const packet of await relays) assert.deepEqual(packet, { ...batch, sender: owner, moves });
+  }
+  b.emit('HIPASS', { ...batch, moves: [bot] });
+  await nextEvent(b, 'HIPASS_ERROR');
+  for (const moves of [null, [], [null], [bot, bot], [bot, move(peer, 1)], [bot, move(owner, 22)],
+    [bot, { gsn: owner, cPos: { x: 0, y: 1, z: 361 } }], Array(9).fill(bot)]) {
+    a.emit('HIPASS', { ...batch, moves });
+    assert.equal((await nextEvent(a, 'HIPASS_ERROR')).code, '4000');
+  }
+  const transfer = nextEvent(b, 'HISYNC');
+  a.disconnect();
+  const handoff = await transfer;
+  assert.equal(handoff.master, next);
+  assert.equal(handoff.actors.find(p => p.gsn === bot.gsn).x, 1.9);
+  const moves = [move(next, 0), move(owner, 1), bot, ...room.userlist.slice(4).map(p => move(p.gsn, 2))];
+  b.emit('HIPASS', { ...batch, moves });
+  assert.deepEqual(await nextEvent(c, 'HIPASS'), { ...batch, sender: next, moves });
+  assert.deepEqual(received.map(list => list.length), [0, 20, 21]);
+});
+
 test('Battle Royale transfers five bots and two departed heroes without resetting combat', { timeout: 10000 }, async t => {
   const app = await start(':memory:', developmentOptions({
     MULTIPLAYER_ENABLED: 'true', BATTLE_ROYALE_PREVIEW: 'true', MAX_REAL_PLAYER: '3',
@@ -989,6 +1043,10 @@ test('Battle Royale transfers five bots and two departed heroes without resettin
   const b = await matchClient(app, 'Next', 3);
   const c = await matchClient(app, 'Last', 3);
   const clients = [a, b, c];
+  a.request.local_bots = true;
+  b.request.local_bots = true;
+  a.request.move_batch = true;
+  b.request.move_batch = true;
   const matched = nextEvent(a.socket, 'MATCH_INFO');
   for (const client of clients) {
     client.socket.emit('MATCH_REQUEST', client.request);
@@ -1002,6 +1060,8 @@ test('Battle Royale transfers five bots and two departed heroes without resettin
   t.mock.timers.setTime(startMs + 5000);
   const cPos = { x: 4, y: 0, z: 1000 };
   const move = { roomid, tag: 'MOVE', gsn: 'bot-3', cPos };
+  a.socket.emit('HIPASS', { roomid, tag: 'MOVE_BATCH', moves: [{ gsn: move.gsn, cPos }] });
+  assert.equal((await nextEvent(a.socket, 'HIPASS_ERROR')).code, '4000');
   b.socket.emit('HIPASS', move);
   await nextEvent(b.socket, 'HIPASS_ERROR');
   a.socket.emit('HIPASS', { ...move, gsn: last });
@@ -1152,6 +1212,50 @@ test('Battle Royale pays the last human on poison elimination without waiting fo
   assert.equal(user.exp, '1');
 });
 
+test('Hybrid matchmaking offers solo in all modes without a combat room and settles once', { timeout: 20000 }, async t => {
+  const app = await start(':memory:', productionOptions({ NODE_ENV: 'production', MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const clients = await Promise.all([1, 2, 3].map(async mode => {
+    const { socket, login, request } = await matchClient(app, `Hybrid${mode}`, mode,
+      guest(undefined, { app_version: '1.1.14' }));
+    socket.emit('MATCH_REQUEST', { ...request, local_bots: true });
+    assert.equal((await nextEvent(socket, 'MATCH_WAITING')).count, 1);
+    const room = await nextEvent(socket, 'MATCH_SOLO');
+    assert.equal(room.channelno, mode);
+    assert.match(room.roomid, /^solo-[0-9a-f-]{36}$/);
+    assert.ok([0, 1, 2].includes(room.map_idx));
+    assert.equal(app.io.of('/').adapter.rooms.has(room.roomid), false);
+    const fields = battleFields(mode, { room_id: room.roomid, map_idx: String(room.map_idx) });
+    const post = (pg, extra) => app.post(authenticated(login, pg, { ...fields, ...extra }));
+    return { socket, request, post, fields, mode };
+  }));
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  error(await clients[0].post('game_entryfee', clients[1].fields), '4003');
+  for (const { post, fields, mode } of clients) {
+    const lobby = async () => success(await post('check_lobby')).user_info;
+    const before = Number((await lobby()).jewel);
+    error(await post('game_entryfee', { map_idx: String((Number(fields.map_idx) + 1) % 3) }), '4003');
+    const entry = success(await post('game_entryfee'));
+    assert.deepEqual(success(await post('game_entryfee')), entry);
+    assert.equal(Number((await lobby()).jewel), before - (mode === 3 ? 1 : 0));
+    error(await post('game_singleresult'), '4003');
+  }
+  t.mock.timers.setTime(now + 10000);
+  error(await clients[2].post('game_singleresult', { total_kill: '8' }), '4000');
+  for (const { post } of clients) {
+    const receipt = success(await post('game_singleresult'));
+    assert.deepEqual(success(await post('game_singleresult')), receipt);
+    error(await post('game_singleresult', { total_kill: '1' }), '4003');
+  }
+  const { socket, request } = clients[0];
+  t.mock.timers.reset();
+  socket.emit('MATCH_REQUEST', { ...request, local_bots: true });
+  assert.equal((await nextEvent(socket, 'MATCH_WAITING')).count, 1);
+  socket.emit('MATCH_CANCEL', {});
+  await nextEvent(socket, 'MATCH_CANCEL');
+});
+
 test('Battle Royale timeout fills seven bot profiles except in strict duels', { timeout: 15000 }, async t => {
   const log = t.mock.method(console, 'log');
   await Promise.all(['2', '8'].map(async limit => {
@@ -1160,6 +1264,7 @@ test('Battle Royale timeout fills seven bot profiles except in strict duels', { 
     }));
     t.after(() => app.close());
     const { socket, request } = await matchClient(app, 'SoloGuest', 3);
+    if (limit === '2') request.local_bots = true;
     socket.emit('MATCH_REQUEST', request);
     assert.deepEqual(await nextEvent(socket, 'MATCH_WAITING'), { count: 1, capacity: Number(limit), timeout: 10 });
     if (limit === '2') {
@@ -1193,6 +1298,8 @@ test('Dev Socket.IO isolates Defense reservations from Team Jam and prevents cro
   const jam = await matchClient(app, 'JamOne', 1);
   const defense = await matchClient(app, 'TowerOne', 2);
   const peer = await matchClient(app, 'TowerTwo', 2);
+  defense.request.local_bots = true;
+  peer.request.local_bots = true;
   for (const { socket, request } of [jam, defense]) {
     socket.emit('MATCH_REQUEST', request);
     assert.equal((await nextEvent(socket, 'MATCH_WAITING')).count, 1);
@@ -1800,6 +1907,21 @@ test('Battle Royale treats even slots as opponents and removes summons permanent
   assert.deepEqual(game.tick(18000).rows.map(p => p.rank), [2, 1, 3]);
 });
 
+test('MOVE skips ordinary scans but resolves overdue poison before the player escapes', () => {
+  const { game, events } = skillGame(201001, false, 201001, true);
+  const move = (x, now) => {
+    if (game.movementNeedsTick(now)) game.tick(now);
+    assert.ok(game.action({ tag: 'MOVE', gsn: 'A', cPos: { x, y: 0, z: 1000 } }, now));
+  };
+  move(19, 1000);
+  game.tick(16350);
+  assert.equal(game.movementNeedsTick(16375), false);
+  move(0, 16376);
+  assert.deepEqual(events.filter(e => e.tag === 'LIFE').map(e => [e.gsn, e.hp]), [['A', 500]]);
+  game.tick(16400);
+  assert.deepEqual(events.at(-1), { tag: 'POISON', gsn: 'A', exposed: false });
+});
+
 test('Battle Royale poison resets on escape but not across corners or active rings', () => {
   const { game, events } = skillGame(201001, false, 201001, true);
   const move = (x, y, now) => assert.ok(game.action({ tag: 'MOVE', gsn: 'A', cPos: { x, y } }, now));
@@ -1855,7 +1977,12 @@ test('Battle Royale area hits stationary spawn targets and stops at the final el
   const cPos = { x: 9, y: 18 };
   assert.ok(game.action({ tag: 'MOVE', gsn: 'bot-1', cPos }, 5000));
   assert.ok(game.action({ ...fire, cPos }, 5000));
-  for (let i = 0; i < 6; i++) assert.equal(game.tick(5000 + i * 400), undefined);
+  for (let i = 0; i < 6; i++) {
+    const now = 5000 + i * 400;
+    assert.ok(game.movementNeedsTick(now));
+    assert.equal(game.tick(now), undefined);
+    assert.equal(game.movementNeedsTick(now + 399), false);
+  }
   const result = game.tick(7400);
   assert.equal(result.reason, 'last_survivor');
   assert.deepEqual(result.rows.map(p => [p.rank, p.kills]), [[1, 2], [3, 0], [2, 0]]);
@@ -2149,6 +2276,8 @@ test('Dev Team Jam drops gems on death, cancels victory and respawns with protec
   assert.equal(events.filter((e) => e.tag === 'SPAWNJAM').length, 20);
   assert.deepEqual(events.at(-1), { tag: 'SCORE', scoreA: 0, scoreB: 0, countdown_ms: '0' });
   assert.equal(game.action({ tag: 'MOVE', sender: 'A', gsn: 'A' }, 96999), false);
+  assert.equal(game.movementNeedsTick(96999), false);
+  assert.ok(game.movementNeedsTick(97000));
   game.tick(97000);
   assert.deepEqual(events.at(-1), { tag: 'RESPAWN', gsn: 'A', spawn: 0 });
   game.action({ tag: 'MOVE', sender: 'A', gsn: 'A', cPos: { x: 3, y: 0 } }, 97000);
@@ -2168,6 +2297,8 @@ test('Dev Team Jam counts gems across three teammates and ends after fifteen sec
   collectTen();
   assert.deepEqual([...new Set(events.filter((e) => e.tag === 'GETJAM').map((e) => e.gsn))], ['A', 'bot-2', 'bot-4']);
   assert.equal(game.tick(105349), undefined);
+  assert.equal(game.movementNeedsTick(105349), false);
+  assert.ok(game.movementNeedsTick(105350));
   assert.deepEqual(game.tick(105350), { scoreA: 10, scoreB: 0 });
 });
 
@@ -4057,6 +4188,73 @@ test('upgrade migration enrolls only current-week completed scores without fabri
   assert.equal(result.my_score, '5');
   assert.equal(result.new_league_id, '102');
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM league_results').get().n, 1);
+});
+
+test('shop_nickupdate charges once, persists the name and supports older clients', async t => {
+  const f = await progressionFixture(t);
+  f.edit(state => { state.user_info.jewel = '40'; });
+  const change = { nickname: 'NewHero', request_id: crypto.randomUUID() };
+  const rename = fields => f.post('shop_nickupdate', fields);
+  error(await rename({ ...change, nickname: ' Hero' }), '4000');
+  const expected = { nick: 'NewHero', curMoneyType: '6', curMoney: '20' };
+  assert.deepEqual(success(await rename(change)), expected);
+  await f.restart();
+  assert.deepEqual(success(await rename(change)), expected);
+  error(await rename({ ...change, nickname: 'OtherHero' }), '4003');
+  assert.deepEqual(success(await rename({ nickname: 'NewHero' })), expected);
+  assert.equal(success(await rename({ nickname: 'OtherHero' })).curMoney, '0');
+  error(await rename({ nickname: 'TooPoor' }), '4003');
+  const user = f.read().user_info;
+  assert.equal(user.nickname, 'OtherHero');
+  assert.equal(user.jewel, '0');
+});
+
+test('Editor MAX reward updates the development chest and survives a lobby refresh', async t => {
+  const app = await start(':memory:', { development: true });
+  t.after(() => app.close());
+  const login = await battleGuest(app);
+  assert.equal(login.data.editor_chest_ad_seconds, 3600);
+  assert.equal(login.data.max_chest_ad_seconds, undefined);
+  const post = async (pg, fields) => success(await app.post(authenticated(login, pg, fields)));
+  const chest = async () => (await post('check_lobby')).chest_info[2];
+  const { slot_id, chest_id, chest_instance } = await chest();
+  const fields = { slot_id, chest_id, chest_instance };
+  await post('chest_unlock', { ...fields, request_id: crypto.randomUUID(), nowYN: 'N' });
+  const before = (await chest()).complete_value;
+  const result = await post('chest_ad_reduce', {
+    ...fields, expected_complete_value: before, request_id: crypto.randomUUID(),
+  });
+  assert.ok(result.completeValue < before);
+  assert.equal((await chest()).complete_value, result.completeValue);
+});
+
+test('MAX chest ads reduce only the current reward timer once per view and never charge jewels', async t => {
+  const f = await progressionFixture(t);
+  assert.equal(f.login.data.editor_chest_ad_seconds, undefined);
+  assert.equal(f.login.data.max_chest_ad_seconds, 3600);
+  const jewels = f.read().user_info.jewel;
+  const claim = (extra = {}) => f.post('chest_ad_reduce', f.chest(3, {
+    expected_complete_value: f.read().chest_info[2].complete_value, ...extra,
+  }));
+  error(await claim(), '4003');
+  success(await f.post('chest_unlock', f.chest(3)));
+  error(await claim({ slot_id: '1' }), '4000');
+  error(await claim({ chest_instance: crypto.randomUUID() }), '4003');
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const utc = minutes => new Date(now + minutes * 60000).toISOString().slice(0, 19).replace(/[-T:]/g, '');
+  f.edit(state => { state.chest_info[2].complete_value = utc(135); });
+  const view = { request_id: crypto.randomUUID(), expected_complete_value: utc(135) };
+  assert.equal(success(await claim(view)).completeValue, utc(75));
+  await f.restart();
+  assert.equal(success(await claim(view)).completeValue, utc(75));
+  error(await claim({ expected_complete_value: utc(135) }), '4003');
+  assert.equal(success(await claim()).completeValue, utc(15));
+  assert.equal(success(await claim()).completeValue, utc(0));
+  t.mock.timers.setTime(now + 5000);
+  assert.equal(success(await claim()).completeValue, utc(0));
+  assert.equal(f.read().user_info.jewel, jewels);
+  success(await f.post('chest_open', f.chest(3)));
 });
 
 test('chests validate ownership/readiness, enforce one timer and charge exact instant-open cost', async (t) => {

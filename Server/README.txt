@@ -11,7 +11,8 @@ From the Unity project root:
 This command binds 127.0.0.1:3100, uses Server/data/game-dev.sqlite and
 ignores the normal host, port, public URL and store settings. Do not copy
 production accounts or credentials into Dev. Use a new guest. Payments,
-rewarded ad claims and the reward callback are disabled. Stop with Ctrl+C.
+Vungle claims and the reward callback are disabled. Editor MAX simulations
+can reduce dev chest timers (editor_chest_ad_seconds=3600). Stop with Ctrl+C.
 
 Editor: exit Play Mode, open Tools > HeroPocket > Server Environment,
 select Local Development, Staging VPS or Production, then start IntroScene.
@@ -107,6 +108,27 @@ pulse deals 200 damage to unshielded enemies and heals friendly heroes
 (including the caster) by up to 160 HP. Moving outside stops the effect.
 Pharaoh's super follows the caster for 4 seconds. The server checks enemy
 heroes within radius 2.7 every 0.4 seconds for up to ten 210-damage pulses.
+
+HYBRID MATCHMAKING (Team Jam, Defense and Battle Royale)
+Current Unity clients send local_bots: true in MATCH_REQUEST when bot fill
+is enabled. If exactly one player remains at the 10-second deadline, the
+server sends MATCH_SOLO {roomid, channelno, map_idx} instead of MATCH_INFO.
+No Socket.IO combat room, JOIN_ROOM, periodic simulation or combat packets
+are needed. Presence remains online. The following realtime sections apply
+to rooms with multiple players and legacy clients without this capability.
+Strict two-player queues still time out without a peer. Realtime rooms never
+switch to local combat after disconnects.
+
+The solo- prefixed ID reserves the account, mode, hero and map for 30 seconds.
+Ignoring the offer costs nothing. game_entryfee accepts it once, then Unity
+plays locally against 5 team bots or 7 Royale bots. Only game_singleresult
+settles rewards. A dropped socket does not cancel a registered local game;
+HTTP access is required for settlement. Abandoning it forfeits the fee.
+The server validates identity, timing (1 second through play time + 10 min),
+rank and stat bounds, not the actual client-reported combat outcome.
+Look for [Match] mode SOLO, SOLO START and SOLO CLOSED (result accepted).
+An abandoned local game has no result event. Check two simultaneous players
+still produce MATCH_INFO and JOIN/START before rolling out the new client.
 
 BATTLE ROYALE (mode 3, Dev realtime combat preview)
   MULTIPLAYER_ENABLED=true BATTLE_ROYALE_PREVIEW=true MAX_REAL_PLAYERS=8 node Server/bootstrap-server.cjs --dev
@@ -279,6 +301,27 @@ Move both heroes toward the center. Check turns, stops, normal attacks and
 skills on both screens. RX moves and attacks count incoming actions only.
 HIPASS relays MOVE, FIRE and FIRE_END to the active opponent without echo.
 The sender plays attacks locally. Motion updates target 20 Hz while moving.
+Online rooms run periodic simulation every 50 ms. MOVE and FIRE_END are
+validated and relayed immediately without a full room scan unless a match
+deadline, gem countdown, poison damage, area pulse or respawn is due.
+Pickups use the latest accepted positions at simulation time. FIRE, HIT
+and departure still synchronize combat immediately, so 20 Hz is a baseline,
+not a hard cap. After a hit, Royale eliminations and destroyed Defense
+towers are settled without running the full simulation a second time.
+No protocol change or Unity client update is required for this optimization.
+
+MOVE_BATCH (optional, all three online modes)
+Clients advertise move_batch: true in MATCH_REQUEST. Only when every human
+supports it does START contain move_batch: true. Otherwise use MOVE, including
+when connecting to an older server. One changed hero still uses MOVE.
+For multiple simultaneous changes, send one HIPASS payload:
+  {roomid, tag: "MOVE_BATCH", moves: [{gsn, cPos: {x, y, z}}, ...]}
+The sender may include itself and, as master, its current bots. The server
+checks the whole list for ownership, duplicates and bounds before applying
+anything. Dead actors are skipped; living samples are relayed together with
+the authenticated sender and without echo. FIRE, FIRE_END and HIT stay
+separate. Continuous movement targets 20 samples/s; starts and stops can
+trigger additional packets. SOLO has no movement traffic.
 
 STEP 11: DEV TEAM JAM STATE
 Restart the enabled Dev server and rebuild both clients together. Move to
@@ -416,7 +459,8 @@ BOT BATTLE RESULTS (STEP 3)
 Local Bootstrap clients use bots unless explicitly opted into Dev Team Jam.
 The combat tutorial is unchanged and still finishes via user_nickupdate.
 Modes: 1 = gem team battle, 2 = team defense, 3 = Battle Royale.
-The client creates one room_id before entering and keeps it through results.
+Use the server room_id for MATCH_SOLO; otherwise the local bot client creates
+one room_id before entering. Keep it through results.
 game_entryfee registers that ID with the account, mode, hero and map, and
 deducts the table entry fee once. Team modes are currently free.
 Offline Battle Royale costs 1 jewel. Insufficient balance blocks offline entry.
@@ -494,6 +538,12 @@ The server calculates the price and checks the balance itself.
 There is no ad bypass for the free chest. Configured UWP builds can reduce
 a reward-chest timer once per chest instance by CommonTable.AdChestTimeCut
 (currently 60 minutes), only after a verified Vungle server callback.
+Android MAX uses a separate client-reported reward. Non-development login
+advertises max_chest_ad_seconds=3600. Each rewarded view reduces the current
+timer by up to one hour; no daily or per-chest cap. Use a new request_id per
+view and retry the identical payload on network failure. The server checks
+the account, chest instance, slot and prior timestamp, not proof of viewing.
+This is NOT a verified ad impression. Deploy the backend before the app.
 
 Gold, jewel and each rarity roll are independent probabilities out of 10000,
 followed by an inclusive Min..Max amount roll. The original Jewel_Min,
@@ -1154,7 +1204,12 @@ quest_complete: gsn, sessionid, id, quest_day, request_id
 achievement_complete: gsn, sessionid, id, expected_step, request_id
 character_getlist: gsn, sessionid, char_id (0 = all owned heroes)
 user_nickupdate: gsn, sessionid, nickname (tutorial completion only)
+shop_nickupdate: gsn, sessionid, nickname, request_id (optional for legacy clients).
+  After tutorial, charges the ShopTable category 7 jewel price for a different
+  name. Returns nick, curMoneyType=6 and curMoney. Reuse request_id for retries.
 chest_unlock: gsn, sessionid, slot_id=3..6, chest_id, chest_instance, request_id
+chest_ad_reduce: same as chest_unlock plus expected_complete_value (previous
+  UTC complete_value); returns completeValue. No jewel cost or auto-open.
 chest_open: gsn, sessionid, slot_id=1..6, chest_id, chest_instance, request_id,
   nowYN=N (ready chest) or Y (instant reward chest)
 character_upgradeskill: gsn, sessionid, char_id, skill_type=0..2,

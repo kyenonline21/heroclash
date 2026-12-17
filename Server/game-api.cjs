@@ -13,6 +13,8 @@ class ApiError extends Error {
   }
 }
 
+const maxChestAdSeconds = 3600;
+
 function utcTime(date) {
   return date.toISOString().slice(0, 19).replace(/[-T:]/g, '');
 }
@@ -145,6 +147,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     }
   }
   const products = tables.get('ShopTable');
+  const renameProduct = products.find(row => row.Category === 7 && row.IsActive === 1 && row.StoreType === 0);
   const leagues = tables.get('LeagueTable');
   const leagueRewards = tables.get('LeagueRewardTable');
   const weeklyRewards = tables.get('WeeklyRankingRewardTable');
@@ -1141,6 +1144,16 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     return hero;
   }
 
+  // No simulation or fee until the client accepts the solo offer via game_entryfee.
+  const soloReservations = new Map();
+  function reserveSolo(gsn, mode, hero, map) {
+    const id = `solo-${crypto.randomUUID()}`;
+    const timer = setTimeout(() => soloReservations.delete(id), 30000);
+    timer.unref();
+    soloReservations.set(id, { gsn, mode, hero, map, timer, expires: Date.now() + 30000 });
+    return id;
+  }
+
   function battleEntry(fields, account, state) {
     requireBattleTutorial(account);
     const roomId = required(fields, 'room_id');
@@ -1150,7 +1163,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     battleHero(state, heroId);
     const settings = modes.find((row) => row.ModeID === modeId);
     const identity = { mode: modeId, hero: heroId, map: mapIdx };
-    return transaction(() => {
+    const reservation = soloReservations.get(roomId);
+    const result = transaction(() => {
       const previous = db.prepare('SELECT * FROM battles WHERE gsn = ? AND room_id = ?')
         .get(account.gsn, roomId);
       if (previous) {
@@ -1159,6 +1173,11 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
           throw new ApiError(4003, 'Battle ID is already used by a different or completed battle.');
         }
         return entry.response;
+      }
+      if (roomId.startsWith('solo-') && (!reservation || reservation.expires <= Date.now()
+        || reservation.gsn !== String(account.gsn) || reservation.mode !== modeId
+        || reservation.hero !== heroId || reservation.map !== mapIdx)) {
+        throw new ApiError(4003, 'Solo reservation expired or does not match this battle.');
       }
       const moneyKey = settings.EntryFeeType === 5 ? 'gold' : 'jewel';
       if (settings.EntryFee > 0) {
@@ -1180,6 +1199,12 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
         .run(account.gsn, roomId, JSON.stringify({ identity, response }), Date.now());
       return response;
     });
+    if (reservation) {
+      clearTimeout(reservation.timer);
+      soloReservations.delete(roomId);
+      console.log(`[Match] SOLO START: ${roomId} mode=${modeId}`);
+    }
+    return result;
   }
 
   function battleResult(fields, account, state, now) {
@@ -1226,6 +1251,18 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
         throw new ApiError(4003, 'This battle already has a different result.');
       }
       return JSON.parse(battle.result_json);
+    }
+    if (!multiplayer && roomId.startsWith('solo-')) {
+      const elapsed = now - battle.created_at;
+      if (elapsed < 1000 || elapsed > (settings.PlayTime + 600) * 1000) {
+        throw new ApiError(4003, 'Solo result outside the allowed time window.');
+      }
+      if ((modeId === 3 && (stats.total_kill > settings.EntryMemberCount - 1 || mvp !== '0'))
+        || (mvp !== '0' && mvp !== String(account.gsn))
+        || stats.total_kill > settings.PlayTime || stats.get_jam > settings.PlayTime * 10
+        || stats.get_potion > settings.PlayTime || stats.turret_kill > 4) {
+        throw new ApiError(4000, 'Invalid solo battle statistics.');
+      }
     }
     const reward = rewards.find((row) => row.IngameModeID === modeId
       && row.IngameModeType === (modeId === 3 ? 2 : 1) && row.IngameResult === outcome);
@@ -1324,6 +1361,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     saveState(account.gsn, state);
     db.prepare('UPDATE battles SET result_request = ?, result_json = ? WHERE gsn = ? AND room_id = ?')
       .run(normalized, JSON.stringify(response), account.gsn, roomId);
+    if (!multiplayer && roomId.startsWith('solo-')) console.log(`[Match] SOLO CLOSED: ${roomId} mode=${modeId}`);
     return response;
   }
 
@@ -1515,6 +1553,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       country: 'G9',
       gsn: String(account.gsn),
       sessionid: token,
+      ...(development ? { editor_chest_ad_seconds: maxChestAdSeconds } : { max_chest_ad_seconds: maxChestAdSeconds }),
       email_registered: db.prepare('SELECT 1 FROM email_accounts WHERE gsn = ?').get(account.gsn) ? '1' : '0',
       ...(restored && { google_play_account: crypto.createHash('sha256').update(`google-play:${account.member_id}`).digest('hex') }),
     };
@@ -1646,6 +1685,20 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       return ranking(account, state, false, now);
     case 'ranking_weekly':
       return ranking(account, state, true, now);
+    case 'chest_ad_reduce':
+      if (!account.tutorial_completed) {
+        throw new ApiError(4003, 'Chest ads are unavailable.');
+      }
+      return mutation(fields, account, state,
+        ['slot_id', 'chest_id', 'chest_instance', 'expected_complete_value'], () => {
+          const chest = ownedChest(fields, state, 3);
+          if (chest.complete_type !== '1' || chest.complete_value !== fields.expected_complete_value) {
+            throw new ApiError(4003, 'Chest timer changed. Refresh the lobby before trying again.');
+          }
+          const end = parseUtcTime(chest.complete_value);
+          chest.complete_value = utcTime(new Date(Math.min(end, Math.max(now, end - maxChestAdSeconds * 1000))));
+          return { completeValue: chest.complete_value };
+        });
     case 'chest_open':
       return chestOpen(fields, account, state);
     case 'character_upgradeskill':
@@ -1672,10 +1725,31 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       // NetHeroInfo.set_data reads .str rather than a nested JSON object.
       return { characterList: heroes.map((hero) => JSON.stringify(hero)) };
     }
+    case 'shop_nickupdate':
     case 'user_nickupdate': {
       const nickname = required(fields, 'nickname', 12);
       if (nickname.trim() !== nickname || /[\u0000-\u001f\u007f]/.test(nickname)) {
         throw new ApiError(4000, 'Nickname must be 1-12 characters without surrounding whitespace or controls.');
+      }
+      if (pg === 'shop_nickupdate') {
+        if (!account.tutorial_completed || renameProduct?.MoneyType !== 2
+          || !Number.isSafeInteger(renameProduct.Price) || renameProduct.Price <= 0) {
+          throw new ApiError(4003, 'Nickname change is unavailable.');
+        }
+        // Older clients send only the target name. Repeating the current name is free.
+        const request = fields.request_id === undefined ? { ...fields, request_id: crypto.randomUUID() } : fields;
+        return mutation(request, account, state, ['nickname'], () => {
+          const user = state.user_info;
+          if (user.nickname !== nickname) {
+            if (Number(user.jewel) < renameProduct.Price) {
+              throw new ApiError(4003, 'Not enough jewels to change nickname.');
+            }
+            user.jewel = String(Number(user.jewel) - renameProduct.Price);
+            user.nickname = nickname;
+            addProgress(state, 910, renameProduct.Price);
+          }
+          return { nick: user.nickname, curMoneyType: '6', curMoney: user.jewel };
+        });
       }
       if (account.tutorial_completed) {
         if (state.user_info.nickname === nickname) {
@@ -1723,6 +1797,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   }
 
   return {
+    reserveSolo,
     registerRoomBattle,
     recoverRoyaleEntries,
     finishRoomBattle,
@@ -1779,6 +1854,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     }
     },
     close() {
+    for (const { timer } of soloReservations.values()) clearTimeout(timer);
+    soloReservations.clear();
     db.close();
     },
   };
