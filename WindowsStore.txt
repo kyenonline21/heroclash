@@ -1,0 +1,46 @@
+Hero Clash - Microsoft Store / Windows PC (UWP x64)
+
+This branch adds an Editor tool, NOT the complete Unity project.
+Use the same base Unity project as the Mac build. Keep the Git checkout
+separate from the game directory. Do not copy signing keys, private
+credentials, Library, Temp or the Mac .git folder to the Windows build.
+
+1. On Windows, copy the original Assets, Packages and ProjectSettings
+   into C:\HC\Game. Install Unity 6000.3.14f1 with Universal Windows
+   Platform Build Support and Windows IL2CPP support. Install Visual
+   Studio 2022 with UWP C++ tools, MSVC v143, Windows SDK and Unity tools.
+
+2. PowerShell, with Unity closed:
+   git clone --single-branch --branch feature/windows-store https://github.com/kyenonline21/heroclash.git C:\HC\Tools
+   Copy-Item 'C:\HC\Tools\Assets\Scripts\Editor\WindowsStoreBuild.cs*' 'C:\HC\Game\Assets\Scripts\Editor\'
+   For later updates run git -C C:\HC\Tools pull --ff-only and repeat Copy-Item.
+   Do not replace the game Assets directory with the partial Git tree.
+
+3. Open C:\HC\Game. In File > Build Profiles switch to Universal Windows
+   Platform and wait for import. Keep the eight enabled game scenes with
+   IntroScene first. Use the global scene list. Set Player version to X.Y.Z.
+   In UWP Publishing Settings use your Partner Center package identity,
+   publisher, images and a valid local signing certificate. Replace any
+   missing test certificate. Do not commit certificates or passwords.
+
+4. Tools > Windows Store > Export UWP x64. This exports a non-development
+   D3D solution to Builds\WindowsStore\x64 with IL2CPP, desktop support,
+   internetClient and package version X.Y.Z.0. The temporary HeroClash
+   package name, if used, is NOT a Store association. The UWP scene build
+   uses the production server and hides the account reset control. Editor
+   settings and source scenes do not need to be switched to production.
+   Existing input axes and touch controls are unchanged.
+
+5. Open the generated .sln in Visual Studio. Associate the app with its
+   Microsoft Store listing. Verify publisher, version, x64, icons and
+   internetClient in Package.appxmanifest. Enable Developer Mode for
+   local deployment. Choose Release, x64, Local Machine and deploy.
+   Test guest login, WASD, mouse, a private match, suspend and reconnect.
+   This uses live accounts. Use a dedicated test account.
+
+6. For submission, select Master x64 if available, Create App Packages
+   for Microsoft Store, run Windows App Certification Kit and upload the
+   generated Store upload package in Partner Center. Verify the version
+   exceeds the previous submission. Review privacy and age declarations.
+   Store purchases require Partner Center products and server setup
+   (Server/README.txt). This export does not configure ads or billing.
