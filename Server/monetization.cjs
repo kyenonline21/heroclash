@@ -71,12 +71,15 @@ function createMonetization({
       UNIQUE (gsn, kind, target)
     );
   `);
+  if (!db.prepare('PRAGMA table_info(store_intents)').all().some(column => column.name === 'client_fulfillment')) {
+    db.exec('ALTER TABLE store_intents ADD COLUMN client_fulfillment INTEGER NOT NULL DEFAULT 0');
+  }
   const inFlight = new Map();
   const loadState = (gsn) => JSON.parse(db.prepare('SELECT state_json FROM accounts WHERE gsn = ?').get(gsn).state_json);
   const saveState = (gsn, state) => db.prepare('UPDATE accounts SET state_json = ? WHERE gsn = ?')
     .run(JSON.stringify(state), gsn);
-  const storeReady = () => {
-    if (!store.configured) {
+  const storeReady = (client = false) => {
+    if (!store.configured && !client) {
       throw new ApiError(4003, 'Microsoft Store is not configured on this server. No payment was started.');
     }
   };
@@ -88,15 +91,27 @@ function createMonetization({
     intent_id: row.intent_id, product_id: String(row.shop_id), store_id: row.store_id,
     fulfillment_started: row.fulfillment_started ? '1' : '0',
   });
+  function grantStorePack(row) {
+    transaction(() => {
+      const current = db.prepare('SELECT granted_at FROM store_intents WHERE intent_id = ?').get(row.intent_id);
+      if (current.granted_at !== null) return;
+      const state = loadState(row.gsn);
+      state.user_info.jewel = String(Number(state.user_info.jewel) + row.amount);
+      saveState(row.gsn, state);
+      db.prepare('UPDATE store_intents SET granted_at = ? WHERE intent_id = ?').run(Date.now(), row.intent_id);
+    });
+  }
 
   async function handle(fields, account, now) {
     const pg = fields.pg;
     if (!account.tutorial_completed) {
       throw new ApiError(4003, 'Complete the tutorial before purchasing or using rewarded ads.');
     }
+    const client = store?.clientFulfillment === true && !store.configured && fields.uwp_client === '1';
     if (pg === 'store_catalog') {
       return {
-        store_enabled: store.configured ? '1' : '0',
+        store_enabled: store.configured || client ? '1' : '0',
+        client_fulfillment: client ? '1' : '0',
         ads_enabled: adsConfigured ? '1' : '0',
         products: catalog.filter((item) => item.storeId).map((item) => ({
           product_id: String(item.shopId), store_id: item.storeId, amount: String(item.amount),
@@ -105,8 +120,8 @@ function createMonetization({
     }
     if (pg === 'store_pending') {
       return {
-        list: db.prepare('SELECT * FROM store_intents WHERE gsn = ? AND granted_at IS NULL ORDER BY created_at')
-          .all(account.gsn).map(storeInfo)
+        list: db.prepare(`SELECT * FROM store_intents WHERE gsn = ? AND client_fulfillment = ?
+          AND granted_at IS NULL ORDER BY created_at`).all(account.gsn, Number(client)).map(storeInfo)
       };
     }
     if (pg === 'store_identity') {
@@ -114,7 +129,7 @@ function createMonetization({
       return { service_ticket: await store.identityTicket(), publisher_user_id: String(account.gsn) };
     }
     if (pg === 'store_begin') {
-      storeReady();
+      storeReady(client);
       const id = integer(fields, 'product_id', 1, 2147483647);
       const product = catalog.find((item) => item.shopId === id && item.storeId);
       if (!product) {
@@ -123,23 +138,39 @@ function createMonetization({
       return transaction(() => {
         let row = db.prepare('SELECT * FROM store_intents WHERE gsn = ? AND shop_id = ? AND granted_at IS NULL')
           .get(account.gsn, id);
+        if (row && (row.client_fulfillment !== Number(client) || row.store_id !== product.storeId)) {
+          throw new ApiError(4003, 'Resolve the pending purchase before changing Microsoft Store configuration.');
+        }
         if (!row) {
           row = {
             intent_id: crypto.randomUUID(), gsn: account.gsn, shop_id: id,
             store_id: product.storeId, amount: product.amount, created_at: now,
           };
-          db.prepare(`INSERT INTO store_intents (intent_id, gsn, shop_id, store_id, amount, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)`).run(row.intent_id, row.gsn, id, row.store_id, row.amount, now);
+          db.prepare(`INSERT INTO store_intents (intent_id, gsn, shop_id, store_id, amount, created_at, client_fulfillment)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`).run(row.intent_id, row.gsn, id, row.store_id, row.amount, now, Number(client));
         }
         return storeInfo(row);
       });
     }
     if (pg === 'store_redeem') {
-      storeReady();
+      storeReady(client);
       const id = required(fields, 'intent_id');
       const row = db.prepare('SELECT * FROM store_intents WHERE intent_id = ? AND gsn = ?').get(id, account.gsn);
-      if (!row) {
+      if (!row || row.client_fulfillment !== Number(client)) {
         throw new ApiError(4003, 'Purchase intent does not belong to this account.');
+      }
+      if (client) {
+        if (fields.store_id !== row.store_id) throw new ApiError(4003, 'Microsoft Store product mismatch.');
+        if (fields.fulfillment === 'prepare') {
+          if (row.granted_at !== null) throw new ApiError(4003, 'This purchase has already been credited.');
+          db.prepare('UPDATE store_intents SET fulfillment_started = 1 WHERE intent_id = ?').run(id);
+          return { intent_id: id, fulfillment_started: '1' };
+        }
+        if (!row.fulfillment_started || fields.fulfillment !== 'succeeded') {
+          throw new ApiError(4003, 'Microsoft Store fulfillment has not been confirmed.');
+        }
+        grantStorePack(row);
+        return { ...storeInfo(row), remain_value: loadState(account.gsn).user_info.jewel };
       }
       const userKey = required(fields, 'user_key', 16000);
       if (!row.granted_at) {
@@ -148,16 +179,7 @@ function createMonetization({
           const work = (async () => {
             // Commit the durable tracking ID before the remote call; always reuse it after a crash.
             await store.consume({ storeId: row.store_id, intentId: id, userKey, gsn: account.gsn });
-            transaction(() => {
-              const current = db.prepare('SELECT granted_at FROM store_intents WHERE intent_id = ?').get(id);
-              if (current.granted_at !== null) {
-                return;
-              }
-              const state = loadState(account.gsn);
-              state.user_info.jewel = String(Number(state.user_info.jewel) + row.amount);
-              saveState(account.gsn, state);
-              db.prepare('UPDATE store_intents SET granted_at = ? WHERE intent_id = ?').run(Date.now(), id);
-            });
+            grantStorePack(row);
           })();
           inFlight.set(id, work);
         }

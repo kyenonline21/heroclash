@@ -1287,7 +1287,11 @@ Do not launch the lobby scene directly; login first to obtain a session.
 Sessions last 24 hours and survive restarts; only their hashes are stored.
 
 IMPLEMENTED FORM APIS (POST /mph)
-check_login: memberType, memberId, udid, optional gsn
+check_login: memberType, memberId, udid, optional gsn and country
+  country is the device locale's two-letter region, not verified nationality
+  or location. Supported codes update the account's cosmetic match flag.
+  Missing/unsupported values keep the previous flag (default G9). Login
+  and match rosters return the saved code; no GPS or IP lookup is used.
 email_register: gsn, sessionid, email, password (8-128 characters)
 email_login: gsn, sessionid, email, password -> gsn and private device identity
 check_lobby: gsn, sessionid
@@ -1581,6 +1585,22 @@ PARTNER CENTER SETUP
    Project -> Store/Publish -> Associate App with the Store.
    Package identity and publisher must match Partner Center.
 
+OPTIONAL WINDOWS CLIENT FULFILLMENT (NO SERVER PAYMENT VERIFICATION)
+Default off. Only use on a backend where unverified Diamond grants are
+acceptable. Set MS_STORE_CLIENT_FULFILLMENT=true on the Node host, leave
+all three MS_STORE_* Entra credentials unset and restart. Requires the
+updated Windows UWP build and valid Store-managed consumable IDs above.
+The uwp_client flag negotiates the protocol, NOT proof of a Windows device
+or a purchase. Any authenticated player who completed the tutorial could
+claim packs without paying. Shared account balances affect every platform.
+Google Play and Amazon still require independent receipt verification.
+
+UWP prepares the account-bound intent, reports one unit fulfilled to the
+Store with the intent GUID, then confirms success to store_redeem. The
+server grants the configured amount once per intent, not per payment.
+Reopen the shop on the same account to retry an interrupted fulfillment.
+Resolve pending purchases before switching modes or changing Store IDs.
+
 MICROSOFT SERVER AUTHENTICATION
 Server verification requires a Microsoft Entra application linked to this
 app's Store services in Partner Center (Product settings/Store services).
@@ -1591,7 +1611,7 @@ Configure ONLY on the Node host, using your normal secret management:
   MS_STORE_CLIENT_ID
   MS_STORE_CLIENT_SECRET
 Do not put the secret in Unity resources, source control, logs or chat.
-Missing all three disables IAP; partially configured credentials fail startup.
+Missing all three disables verified IAP; partial credentials fail startup.
 The service obtains separate OAuth audience tokens for Collections ID
 creation and Store API access. Only the ID-creation ticket reaches UWP;
 the Store API access token stays on the server. Sensitive Store responses
