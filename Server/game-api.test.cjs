@@ -70,6 +70,22 @@ function error(response, code) {
   assert.ok(response.data.message.length > 0);
 }
 
+test('device region updates the saved flag only for supported codes on successful login', async (t) => {
+  const app = await start();
+  t.after(() => app.close());
+  const identity = guest();
+  const original = success(await app.post({ ...identity, country: 'ZZ' }));
+  assert.equal(original.country, 'G9');
+  assert.equal(success(await app.post({ ...identity, country: 'vn' }, true)).country, 'VN');
+  for (const country of ['', 'ZZ', 'G9', 'en-US']) {
+    assert.equal(success(await app.post({ ...identity, country })).country, 'VN');
+  }
+  error(await app.post(guest(undefined, { gsn: original.gsn, country: 'US' })), '4001');
+  assert.equal(success(await app.post(identity)).country, 'VN');
+  assert.equal(success(await app.post({ ...identity, country: 'JP' })).country, 'JP');
+  assert.equal(success(await app.post(identity)).country, 'JP');
+});
+
 test('email registration keeps the current save and restores it on another device', async (t) => {
   const app = await start();
   t.after(() => app.close());
@@ -498,7 +514,7 @@ test('Dev Socket.IO Team Jam validates guests, pairs opposite sides and releases
 }, async (t) => {
   const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '2' }));
   t.after(() => app.close());
-  const first = await battleGuest(app);
+  const first = await battleGuest(app, guest(undefined, { country: 'VN' }));
   const second = await app.post(guest());
   const a = loginSocket(app, first.data);
   const b = loginSocket(app, second.data);
@@ -514,7 +530,7 @@ test('Dev Socket.IO Team Jam validates guests, pairs opposite sides and releases
   await rejected(a, { ...request, char_selection: 999999 }, '4004');
   await rejected(b, other, '4003');
   success(await app.post(authenticated(second, 'user_nickupdate', { nickname: 'SecondHero' })));
-  a.emit('MATCH_REQUEST', { ...request, nickname: 'Ignored', health_lv: 99 });
+  a.emit('MATCH_REQUEST', { ...request, nickname: 'Ignored', health_lv: 99, country: 'US' });
   await nextEvent(a, 'MATCH_WAITING');
   await rejected(a, request, '4003');
   const info = Promise.all([nextEvent(a, 'MATCH_INFO'), nextEvent(b, 'MATCH_INFO')]);
@@ -524,7 +540,7 @@ test('Dev Socket.IO Team Jam validates guests, pairs opposite sides and releases
   assert.ok(left.roomid);
   assert.ok([0, 1, 2].includes(left.map_idx));
   assert.deepEqual(left.userlist, ['BattleHero', 'SecondHero'].map((nickname, i) => ({
-    gsn: [first, second][i].data.gsn, nickname, country: 'G9', char_id: 201001,
+    gsn: [first, second][i].data.gsn, nickname, country: ['VN', 'G9'][i], char_id: 201001,
     health_lv: 0, primary_lv: 0, super_lv: 0,
   })));
   await rejected(b, other, '4003');

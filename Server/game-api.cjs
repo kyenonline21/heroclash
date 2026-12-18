@@ -16,6 +16,19 @@ class ApiError extends Error {
 
 const maxChestAdSeconds = 3600;
 
+// Current ISO 3166-1 alpha-2 codes with sprites in Assets/Resources/img_national_flag.
+const flagCountries = new Set(`AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI
+BJ BM BN BO BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR
+CU CV CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR
+GA GB GD GE GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU
+ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY
+KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MG MH MK ML MM MN MO MP
+MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA
+PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE
+SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL
+TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE
+YT ZA ZM ZW`.split(/\s+/));
+
 function utcTime(date) {
   return date.toISOString().slice(0, 19).replace(/[-T:]/g, '');
 }
@@ -1573,6 +1586,10 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       account = db.prepare('SELECT * FROM accounts WHERE gsn = ?').get(inserted.lastInsertRowid);
     }
     const state = JSON.parse(account.state_json);
+    if (typeof fields.country === 'string' && /^[a-zA-Z]{2}$/.test(fields.country)) {
+      const region = fields.country.toUpperCase();
+      if (flagCountries.has(region)) state.country = region;
+    }
     saveState(account.gsn, state);
     const token = crypto.randomBytes(32).toString('hex');
     const hash = crypto.createHash('sha256').update(token).digest('hex');
@@ -1581,7 +1598,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       .run(hash, account.gsn, now.getTime() + 86400000, appVersionParts(fields.app_version) ? fields.app_version : null);
     return {
       result: account.tutorial_completed ? '1' : '2',
-      country: 'G9',
+      country: state.country ?? 'G9',
       gsn: String(account.gsn),
       sessionid: token,
       ...(development ? { editor_chest_ad_seconds: maxChestAdSeconds } : { max_chest_ad_seconds: maxChestAdSeconds }),
@@ -1902,7 +1919,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     const hero = battleHero(state, heroId);
     if (modeId === 3) royaleFee(state);
     return {
-      gsn, nickname: state.user_info.nickname, country: 'G9', char_id: heroId,
+      gsn, nickname: state.user_info.nickname, country: state.country ?? 'G9', char_id: heroId,
       health_lv: Number(hero.health_lv), primary_lv: Number(hero.primary_lv), super_lv: Number(hero.super_lv),
     };
     },

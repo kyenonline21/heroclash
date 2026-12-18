@@ -210,6 +210,35 @@ test('Amazon App Tester receipts use RVS Cloud Sandbox with the Appstore user ID
   assert.match(requestedUrl, /\/user\/tester%2Fuser\/receiptId\/test%2Freceipt$/);
 });
 
+test('UWP client fulfillment is opt-in and credits only a prepared account/product intent once', async (t) => {
+  const store = createMicrosoftStore({ env: { MS_STORE_CLIENT_FULFILLMENT: 'true' } });
+  const app = await start(t, { store });
+  const uwp = { uwp_client: '1' };
+  assert.equal(success(await app.auth('store_catalog')).store_enabled, '0');
+  assert.equal(success(await app.auth('store_catalog', uwp)).client_fulfillment, '1');
+  error(await app.auth('store_identity', uwp), '4003');
+  error(await app.auth('store_begin', { product_id: '410001' }), '4003');
+  const intent = success(await app.auth('store_begin', { ...uwp, product_id: '410001' }));
+  const confirm = { ...uwp, intent_id: intent.intent_id, store_id: intent.store_id, fulfillment: 'succeeded' };
+  error(await app.auth('store_redeem', confirm), '4003');
+  success(await app.auth('store_redeem', { ...confirm, fulfillment: 'prepare' }));
+  assert.equal(success(await app.auth('store_pending', uwp)).list[0].fulfillment_started, '1');
+  assert.equal(success(await app.auth('check_lobby')).user_info.jewel, '5');
+  error(await app.auth('store_redeem', { ...confirm, store_id: '9TEST0000001' }), '4003');
+  error(await app.auth('store_redeem', { ...confirm, fulfillment: 'cancelled' }), '4003');
+  const identity = crypto.randomUUID();
+  const other = success(await app.post({ pg: 'check_login', memberType: '1', memberId: identity, udid: identity }));
+  const auth = { gsn: other.gsn, sessionid: other.sessionid };
+  success(await app.post({ ...auth, pg: 'user_nickupdate', nickname: 'Other' }));
+  error(await app.post({ ...auth, ...confirm, pg: 'store_redeem' }), '4003');
+  const results = await Promise.all([app.auth('store_redeem', { ...confirm, amount: '9999' }),
+    app.auth('store_redeem', confirm)]);
+  for (const result of results) assert.equal(success(result).remain_value, '35');
+  assert.deepEqual(success(await app.auth('store_pending', uwp)).list, []);
+  error(await app.auth('amazon_purchase', { ...confirm, product_id: '410001' }), '4003');
+  error(await app.auth('google_play_purchase', { ...confirm, product_id: '410001' }), '4003');
+});
+
 test('Store intents bind account/product; concurrent redemption consumes and grants once using authoritative catalog', async (t) => {
   let calls = 0;
   const app = await start(t, {
@@ -224,6 +253,9 @@ test('Store intents bind account/product; concurrent redemption consumes and gra
     }
   });
   const intent = await begin(app);
+  error(await app.auth('store_redeem', {
+    uwp_client: '1', intent_id: intent.intent_id, store_id: intent.store_id, fulfillment: 'succeeded',
+  }), '4000');
   assert.equal((await begin(app)).intent_id, intent.intent_id);
   const second = await begin(app, '410002');
   assert.notEqual(second.intent_id, intent.intent_id);

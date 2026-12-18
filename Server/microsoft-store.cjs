@@ -5,6 +5,13 @@ function createMicrosoftStore({ env = process.env, fetchImpl = fetch } = {}) {
   const client = env.MS_STORE_CLIENT_ID;
   const secret = env.MS_STORE_CLIENT_SECRET;
   const configured = Boolean(tenant && client && secret);
+  const clientFulfillment = env.MS_STORE_CLIENT_FULFILLMENT ?? 'false';
+  if (!['true', 'false'].includes(clientFulfillment)) {
+    throw new Error('MS_STORE_CLIENT_FULFILLMENT must be true or false.');
+  }
+  if (configured && clientFulfillment === 'true') {
+    throw new Error('Choose either Microsoft Store server verification or client fulfillment, not both.');
+  }
   if ([tenant, client, secret].some(Boolean) && !configured) {
     throw new Error('Set all three MS_STORE_TENANT_ID, MS_STORE_CLIENT_ID and MS_STORE_CLIENT_SECRET variables.');
   }
@@ -42,6 +49,7 @@ function createMicrosoftStore({ env = process.env, fetchImpl = fetch } = {}) {
 
   return {
     configured,
+    clientFulfillment: clientFulfillment === 'true',
     identityTicket: () => token('https://onestore.microsoft.com/b2b/keys/create/collections'),
     async consume({ storeId, intentId, userKey, gsn }) {
       const accessToken = await token('https://onestore.microsoft.com');
