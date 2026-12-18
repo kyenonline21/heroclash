@@ -295,6 +295,112 @@ the other player may be outside the camera. Leave room or match
 expiration returns both to the lobby. A missing join cancels the
 reservation after 30 seconds.
 
+PRIVATE ROOMS (TEAM JAM AND DEFENSE)
+Use a multiplayer server with the desired mode enabled, e.g. locally:
+  MULTIPLAYER_ENABLED=true DEFENSE_PREVIEW=true MAX_REAL_PLAYERS=6 node Server/bootstrap-server.cjs --dev
+An updated Unity client shows ROOMS next to normal matchmaking only when
+bootstrap advertises private_rooms and the player limit permits a duel.
+Use different signed-in accounts on the same server. Select a format, pick
+a hero and copy the 6-digit code. Guests choose the same mode, enter the
+code, tap JOIN and select a hero. SWITCH needs space on the other side and
+resets the switching guest's Ready. All guests must be ready before START.
+The first remaining member inherits a vacated lobby. Codes expire after
+15 minutes, on last exit or at launch. Waiting rooms are in memory only.
+
+PrivateRoomLobby.cs and multiplayer/private-rooms.cjs handle the lobby.
+MATCH_PRIVATE actions: create, join, switch, ready, leave, start, invite_list,
+invite and decline. Responses:
+MATCH_PRIVATE_STATE, MATCH_PRIVATE_ERROR or MATCH_PRIVATE_CLOSED. Only at
+launch does MATCH_INFO reserve a friendly- UUID and use normal JOIN_ROOM.
+1v1, 2v2 and 3v3 never fill missing players. 3vAI is three humans on A
+against three bots on B. After play begins a leaver is removed permanently;
+remaining players continue until a side empties or normal victory/time.
+During loading a departure cancels the reservation. No paid entry, rewards,
+quest progress or ranking. LEAVE_ROOM carries friendly and win, not reward.
+Verify both modes with real devices, including changing sides, cancelling
+Ready, loss of the turret/bot master, and returning home after the result.
+
+PLAYER PROFILES (PRIVATE ROOMS / FRIENDS)
+Bootstrap advertises player_profiles=true on multiplayer servers. Unity
+enables avatar and nickname taps on occupied human slots in private rooms,
+weekly/total rankings and league rows. The popup closes via X
+or Back without leaving the room. Older servers keep these links inactive.
+POST /mph with pg=player_profile, gsn and sessionid of the viewer and
+target_gsn from MATCH_PRIVATE_STATE.players[].gsn. No room code or extra
+socket connection is needed. Multiplayer must be enabled and both players
+must have completed the tutorial. Profiles remain available outside rooms.
+Returns string fields gsn, nickname, rep_hero, level, grade, trophy_sum,
+trophy_max, win_sum, hero_count and friend_status (self, none, outgoing,
+incoming or friends). Friendly matches do not contribute to win_sum.
+Invalid IDs including bots return 4000. Missing, unfinished and blocked
+targets return the same 4004. Invalid sessions return 4001.
+On multiplayer startup SQLite adds friendships (one ordered ID pair, NULL
+accepted_at while pending) and directional friend_blocks. Profile lookup is
+read-only. Pending profiles also return requested_at (milliseconds as a string).
+
+FRIEND REQUESTS
+With friend_requests=true, open Friend Requests from Rooms or your own
+public profile. The inbox refreshes on open, on return from a sender's
+profile and on mailbox notifications. Select a sender to accept or decline.
+Both POST /mph operations require the viewer's gsn and sessionid:
+  pg=friend_requests returns requests: [{gsn, nickname}], newest first.
+  pg=friend_request takes target_gsn, a unique request_id and action:
+    send, accept, decline or cancel. For all except send include requested_at
+    from the pending profile. Only the sender may cancel. Only the recipient
+    may accept or decline. Crossed requests require explicit acceptance.
+Retries with the same request_id and fields return the current profile
+without repeating the action. Changed requests return 4090. Both players
+must have fewer than 100 friends to send or accept (4091). A recipient
+can have 30 pending incoming requests (4092). Room invites are separate.
+
+FRIENDS AND ID SEARCH
+With friend_list=true, the lobby bottom bar opens a full Friend page with
+the ranking layout, a scrolling list, ID search and Requests. The Clan
+tab shows Coming Soon. Rooms and profiles keep the compact Friends popup.
+POST /mph with pg=friend_list, gsn and sessionid
+returns friends: [{gsn, nickname}] for the viewer only, sorted by nickname
+then numeric ID. Pending, blocked and unfinished accounts are excluded.
+The lobby adds details=1 to include rep_hero and trophy_sum in each row.
+Compact popups show six players per page. Search uses player_profile with an exact
+numeric target_gsn, including players not yet on the list. Selecting a row
+or searching opens the profile; X or Back refreshes the previous list page.
+
+FRIEND MAILBOX
+New requests create a gift-free mailbox entry in the same transaction.
+The entry includes friend_gsn and requested_at. POST /mph with pg=friend_mail,
+gsn, sessionid and post_seq marks it read and returns the sender's profile
+with Accept and Decline only if the same request is still pending. Resolve it
+via friend_request rather than deleting or claiming it. Cancel, decline
+and accept retire the request mail. Acceptance also sends the requester
+a normal seven-day notice. No rejection notice is sent.
+Authenticated sockets receive MAILBOX_CHANGED {post_cnt: string} on login
+and after committed mailbox changes from friend actions. The badge uses
+the existing active mail count. Offline players get the same persisted
+mail through check_lobby and post_getpostlist. No polling is required.
+
+FRIEND PRESENCE
+With friend_presence=true, Socket.IO sends FRIEND_SNAPSHOT {friends:
+[{gsn, status}]} on authenticated login and FRIEND_PRESENCE {gsn, status}
+on changes. Only accepted friends with completed tutorials and no block
+in either direction receive these events. No room IDs or codes are sent.
+Status is offline, online (including queues and waiting rooms), or
+in_battle from START until leaving the match. Hybrid SOLO switches on
+successful entry and clears on settlement or expiry of the result window.
+Disconnected clients show Unavailable until a new snapshot arrives.
+
+PRIVATE ROOM INVITES
+With room_invites=true, Unity advertises room_invites:true on socket LOGIN.
+Any waiting member can use Invite Friends. MATCH_PRIVATE invite_list with
+the current code returns MATCH_PRIVATE_FRIENDS {code, ids} for available
+online friends. invite with code and target_gsn rechecks eligibility and
+returns MATCH_PRIVATE_INVITED or MATCH_PRIVATE_ERROR. Only the invitee
+receives MATCH_PRIVATE_INVITE with invite_id, nickname, code, channelno,
+format, count, capacity and seconds. Accept opens hero selection; join
+includes invite_id and must finish within 30s. No slot is reserved.
+Decline sends decline with invite_id. MATCH_PRIVATE_INVITE_END dismisses
+expired or invalid invitations, including when the inviter leaves or
+the room fills. Normal six-digit joins remain independent of invitations.
+
 STEP 10: DEV TEAM JAM MOVEMENT AND ATTACKS
 Restart the multiplayer Dev server and rebuild the Development player.
 Move both heroes toward the center. Check turns, stops, normal attacks and
@@ -1204,6 +1310,10 @@ quest_complete: gsn, sessionid, id, quest_day, request_id
 achievement_complete: gsn, sessionid, id, expected_step, request_id
 character_getlist: gsn, sessionid, char_id (0 = all owned heroes)
 user_nickupdate: gsn, sessionid, nickname (tutorial completion only)
+profile_imageupdate: gsn, sessionid, rep_hero (owned character ID).
+After the tutorial, changing the profile icon is free. Returns rep_hero
+as a string. Repeating the same selection does not change the account.
+
 shop_nickupdate: gsn, sessionid, nickname, request_id (optional for legacy clients).
   After tutorial, charges the ShopTable category 7 jewel price for a different
   name. Returns nick, curMoneyType=6 and curMoney. Reuse request_id for retries.

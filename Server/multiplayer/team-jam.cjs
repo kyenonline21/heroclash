@@ -130,6 +130,10 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
       if (!shot.attack.mine) player.shots.delete(key);
     }
     if (defense) return;
+    dropGems(player, now);
+  }
+
+  function dropGems(player, now) {
     for (let i = 0; i < player.gems; i++) {
       const angle = i * 2 * Math.PI / player.gems;
       const { x, y } = player.position;
@@ -138,6 +142,19 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     }
     player.gems = 0;
     updateScore(now);
+  }
+
+  function retire(gsn, now) {
+    const player = players.find(p => p.gsn === gsn);
+    player.respawnAt = Infinity;
+    player.shots.clear();
+    for (const unit of summons.values()) {
+      if (unit.owner === player) life(unit, -unit.hp, now);
+    }
+    if (!player.hp) return;
+    player.hp = 0;
+    emit({ tag: 'LIFE', gsn, hp: 0 });
+    if (player.gems) dropGems(player, now);
   }
 
   function spawnSummon(owner, spec, { idx, dPos, cPos }, now) {
@@ -372,7 +389,7 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     return { ...(defense ? defense.towers.score() : score()), mvp, rows };
   }
 
-  return { action, contact, tick, outcome, movementNeedsTick, inBounds, botCounters, summonOwner, standings, towerHp: defense?.maxHp,
+  return { action, contact, tick, outcome, movementNeedsTick, inBounds, botCounters, summonOwner, standings, retire, towerHp: defense?.maxHp,
     poisonMs: royale?.poisonMs, isAlive: royale?.isAlive };
 }
 

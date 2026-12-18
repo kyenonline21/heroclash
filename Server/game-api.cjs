@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { createMonetization } = require('./monetization.cjs');
+const { createFriends } = require('./multiplayer/friends.cjs');
 
 class ApiError extends Error {
   constructor(code, message, status = 200) {
@@ -540,6 +541,15 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   }
 
   function mutation(fields, account, state, keys, action) {
+    return recordedMutation(fields, account, keys, seq => {
+      refreshProgress(state);
+      const response = action(seq);
+      saveState(account.gsn, state);
+      return response;
+    });
+  }
+
+  function recordedMutation(fields, account, keys, action) {
     const requestId = required(fields, 'request_id');
     const fingerprint = JSON.stringify(keys.map((key) => [key, required(fields, key)]));
     return transaction(() => {
@@ -553,9 +563,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       }
       const inserted = db.prepare('INSERT INTO mutations (gsn, request_id, pg, fingerprint) VALUES (?, ?, ?, ?)')
         .run(account.gsn, requestId, fields.pg, fingerprint);
-      refreshProgress(state);
       const response = action(String(inserted.lastInsertRowid));
-      saveState(account.gsn, state);
       db.prepare('UPDATE mutations SET response_json = ? WHERE seq = ?')
         .run(JSON.stringify(response), inserted.lastInsertRowid);
       return response;
@@ -623,6 +631,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
         post_seq: String(row.post_seq), locale_id: '0', title: row.title, contents: row.contents,
         send_date: utcTime(new Date(row.sent_at)), expire_date: utcTime(new Date(row.expires_at)),
         state: row.read_at === null ? '0' : '1', attachlist: mailAttachments(row),
+        ...friends?.mailFields(row),
       })),
     };
   }
@@ -636,6 +645,9 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
         return { state: '1', post_cnt: String(mailCount(account.gsn, now)) };
       }
       if (fields.pg === 'post_postdelete') {
+        if (row.delivery_key.startsWith('friend-request:')) {
+          throw new ApiError(4003, 'Accept or decline this friend request instead.');
+        }
         if (items.length > 0) {
           throw new ApiError(4003, 'Claim the attached gifts before deleting this mail.');
         }
@@ -1146,6 +1158,16 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
 
   // No simulation or fee until the client accepts the solo offer via game_entryfee.
   const soloReservations = new Map();
+  const activeSolo = new Map();
+  let presence;
+
+  function endSolo(gsn, roomId) {
+    const active = activeSolo.get(gsn);
+    if (!active || active.roomId !== roomId) return;
+    clearTimeout(active.timer);
+    activeSolo.delete(gsn);
+    presence?.battleChanged(gsn);
+  }
   function reserveSolo(gsn, mode, hero, map) {
     const id = `solo-${crypto.randomUUID()}`;
     const timer = setTimeout(() => soloReservations.delete(id), 30000);
@@ -1157,6 +1179,7 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
   function battleEntry(fields, account, state) {
     requireBattleTutorial(account);
     const roomId = required(fields, 'room_id');
+    if (roomId.startsWith('friendly-')) throw new ApiError(4003, 'Friendly rooms have no entry fee or rewards.');
     const modeId = integer(fields, 'mode', 1, 3);
     const heroId = integer(fields, 'play_char_id', 1, 2147483647);
     const mapIdx = integer(fields, 'map_idx', 0, 2);
@@ -1202,6 +1225,12 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     if (reservation) {
       clearTimeout(reservation.timer);
       soloReservations.delete(roomId);
+      const gsn = String(account.gsn);
+      clearTimeout(activeSolo.get(gsn)?.timer);
+      const timer = setTimeout(() => endSolo(gsn, roomId), (settings.PlayTime + 600) * 1000);
+      timer.unref();
+      activeSolo.set(gsn, { roomId, timer });
+      presence?.battleChanged(gsn);
       console.log(`[Match] SOLO START: ${roomId} mode=${modeId}`);
     }
     return result;
@@ -1227,7 +1256,9 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       throw new ApiError(4000, 'Battle statistics do not match the mode or kill count.');
     }
     const identity = { modeId, heroId, mapIdx, win, rank, mvp };
-    return transaction(() => recordBattle(account, state, now, roomId, identity, stats, false));
+    const result = transaction(() => recordBattle(account, state, now, roomId, identity, stats, false));
+    endSolo(String(account.gsn), roomId);
+    return result;
   }
 
   function recordBattle(account, state, now, roomId, identity, stats, multiplayer) {
@@ -1575,6 +1606,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     return account;
   }
 
+  const friends = multiplayerEnabled ? createFriends({ db, integer, ApiError }) : null;
+  let mailboxChanged;
   const monetization = createMonetization({
     db, config: monetizationConfig, store, amazonStore, googleStore, callbackSecret, tables, transaction,
     required, integer, ApiError, utcTime, parseUtcTime,
@@ -1590,6 +1623,43 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     }
     if (pg === 'email_register' || pg === 'email_login') {
       return emailAccount(fields, authenticatedAccount(fields));
+    }
+    if (pg === 'player_profile' || pg === 'friend_requests' || pg === 'friend_request' || pg === 'friend_list'
+      || pg === 'friend_mail') {
+      const viewer = authenticatedAccount(fields);
+      if (!friends) throw new ApiError(4003, 'Multiplayer profiles are disabled.');
+      if (pg === 'friend_requests') return friends.inbox(viewer);
+      if (pg === 'friend_list') return friends.list(viewer, fields.details === '1');
+      if (pg === 'friend_mail') {
+        return transaction(() => {
+          const row = ownedMail(fields, viewer, now);
+          const { friend_gsn, requested_at } = friends.mailFields(row);
+          if (!friend_gsn) throw new ApiError(4003, 'Not a friend request.');
+          const profile = friends.playerProfile(viewer, { target_gsn: friend_gsn });
+          if (profile.friend_status !== 'incoming' || profile.requested_at !== requested_at)
+            throw new ApiError(4090, 'Friend request is no longer available.');
+          if (row.read_at === null) db.prepare('UPDATE mailbox SET read_at = ? WHERE post_seq = ?').run(now, row.post_seq);
+          return profile;
+        });
+      }
+      if (pg === 'friend_request') {
+        const keys = ['target_gsn', 'action'];
+        if (fields.action !== 'send') keys.push('requested_at');
+        let changed = [];
+        recordedMutation(fields, viewer, keys, seq => {
+          changed = friends.change(viewer, fields, now, seq);
+          return { action: fields.action };
+        });
+        // Only committed actions publish notifications, never request_id replays.
+        for (const gsn of changed) mailboxChanged?.(String(gsn));
+        const profile = friends.playerProfile(viewer, fields);
+        if (changed.length && fields.action === 'accept') presence?.accepted(String(viewer.gsn), profile.gsn);
+        if (fields.action === 'accept' || fields.action === 'decline') {
+          profile.post_cnt = String(mailCount(viewer.gsn));
+        }
+        return profile;
+      }
+      return friends.playerProfile(viewer, fields);
     }
     authenticatedAccount(fields);
     settleLeagueWeeks(now);
@@ -1725,6 +1795,15 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
       // NetHeroInfo.set_data reads .str rather than a nested JSON object.
       return { characterList: heroes.map((hero) => JSON.stringify(hero)) };
     }
+    case 'profile_imageupdate': {
+      if (!account.tutorial_completed) throw new ApiError(4003, 'Complete the tutorial before changing your icon.');
+      const hero = battleHero(state, integer(fields, 'rep_hero', 1, 2147483647));
+      if (state.user_info.rep_hero !== hero.char_id) {
+        state.user_info.rep_hero = hero.char_id;
+        saveState(account.gsn, state);
+      }
+      return { rep_hero: hero.char_id };
+    }
     case 'shop_nickupdate':
     case 'user_nickupdate': {
       const nickname = required(fields, 'nickname', 12);
@@ -1798,6 +1877,15 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
 
   return {
     reserveSolo,
+    setFriendPresence(listener) {
+      presence = listener;
+    },
+    presencePeers: gsn => friends.presencePeers(gsn),
+    inSolo: gsn => activeSolo.has(gsn),
+    mailCount,
+    onMailboxChanged(listener) {
+      mailboxChanged = listener;
+    },
     registerRoomBattle,
     recoverRoyaleEntries,
     finishRoomBattle,
@@ -1856,6 +1944,8 @@ function createGameApi({ tables, databasePath, monetizationConfig, store, amazon
     close() {
     for (const { timer } of soloReservations.values()) clearTimeout(timer);
     soloReservations.clear();
+    for (const { timer } of activeSolo.values()) clearTimeout(timer);
+    activeSolo.clear();
     db.close();
     },
   };

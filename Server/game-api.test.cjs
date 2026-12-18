@@ -187,6 +187,33 @@ test('guest -> tutorial nickname -> exact lobby and legacy string-encoded heroes
   assert.equal(returning.gsn, login.data.gsn);
 });
 
+test('profile_imageupdate persists only owned icons and returns the Unity string ID', async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const identity = guest();
+  const login = await app.post(identity);
+  const change = (rep_hero, extra = {}) => app.post(authenticated(login, 'profile_imageupdate', { rep_hero, ...extra }), true);
+  const heroes = success(await app.post(authenticated(login, 'character_getlist', { char_id: '0' })));
+  const [first, second] = heroes.characterList.map(value => JSON.parse(value).char_id);
+  error(await change(second), '4003');
+  success(await app.post(authenticated(login, 'user_nickupdate', { nickname: 'IconTest' })));
+  const before = success(await app.post(authenticated(login, 'check_lobby'))).user_info;
+  assert.equal(before.rep_hero, first);
+  assert.deepEqual(success(await change(second)), { rep_hero: second });
+  assert.deepEqual(success(await change(second)), { rep_hero: second });
+  error(await change(first, { sessionid: 'invalid' }), '4001');
+  error(await change('1.5'), '4000');
+  error(await change('999999'), '4004');
+  const returning = await app.post({ ...identity, gsn: login.data.gsn });
+  success(returning);
+  const after = success(await app.post(authenticated(returning, 'check_lobby'))).user_info;
+  assert.deepEqual(after, { ...before, rep_hero: second });
+  assert.equal(success(await app.post(authenticated(returning, 'ranking_list'))).my_icon, second);
+  const viewer = await battleGuest(app);
+  const profile = success(await app.post(authenticated(viewer, 'player_profile', { target_gsn: login.data.gsn })));
+  assert.equal(profile.rep_hero, second);
+});
+
 test('account, session, tutorial rewards and unlock timer persist across a server restart', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hero-pocket-api-'));
   const databasePath = path.join(directory, 'game.sqlite');
@@ -415,10 +442,10 @@ test('Dev multiplayer opt-in publishes only team jam and does not affect legacy 
 
 const nextEvent = (socket, event) => new Promise((resolve) => socket.once(event, resolve));
 
-function loginSocket(app, fields) {
+function loginSocket(app, fields, roomInvites = false) {
   const { io } = require('socket.io-client');
   const socket = io(app.baseUrl, { transports: ['websocket'], reconnection: false, forceNew: true });
-  socket.emit('LOGIN', { gsn: fields.gsn, sessionid: fields.sessionid });
+  socket.emit('LOGIN', { gsn: fields.gsn, sessionid: fields.sessionid, room_invites: roomInvites });
   return socket;
 }
 
@@ -523,9 +550,462 @@ test('Dev Socket.IO Team Jam validates guests, pairs opposite sides and releases
 async function matchClient(app, nickname, channelno, identity = guest()) {
   const login = await app.post(identity);
   success(await app.post(authenticated(login, 'user_nickupdate', { nickname })));
-  const socket = loginSocket(app, login.data);
+  const socket = loginSocket(app, login.data, true);
   await nextEvent(socket, 'LOGIN');
   return { socket, login, request: { gsn: login.data.gsn, channelno, char_selection: 201001 } };
+}
+
+async function privateCommand(client, action, data, event = 'MATCH_PRIVATE_STATE') {
+  const response = nextEvent(client.socket, event);
+  client.socket.emit('MATCH_PRIVATE', { ...client.request, action, ...data, move_batch: true });
+  return response;
+}
+
+test('Private room roster IDs resolve to public profiles only for authenticated players', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const config = await (await fetch(`${app.baseUrl}/mph_config.json`)).json();
+  assert.equal(config.player_profiles, true);
+  assert.equal(config.friend_requests, true);
+  assert.equal(config.friend_list, true);
+  assert.equal(config.friend_presence, true);
+  assert.equal(config.room_invites, true);
+  const a = await matchClient(app, 'Viewer', 1);
+  const b = await matchClient(app, 'Partner', 1);
+  const { code } = await privateCommand(a, 'create', { format: '2v2' });
+  const state = await privateCommand(b, 'join', { code });
+  const target = state.players[1].gsn;
+  const lookup = (login, target_gsn, extra = {}) => app.post(authenticated(login, 'player_profile', { target_gsn, ...extra }));
+  const lobby = success(await app.post(authenticated(b.login, 'check_lobby')));
+  const user = lobby.user_info;
+  assert.deepEqual(success(await lookup(a.login, target)), {
+    gsn: b.request.gsn, nickname: 'Partner', rep_hero: user.rep_hero, level: user.level,
+    grade: user.grade, trophy_sum: user.trophy_sum, trophy_max: user.trophy_max,
+    win_sum: user.win_sum, hero_count: '2', friend_status: 'none',
+  });
+  assert.equal(success(await lookup(b.login, target)).friend_status, 'self');
+  error(await lookup(a.login, target, { gsn: target }), '4001');
+  const pending = await app.post(guest());
+  error(await lookup(pending, target), '4003');
+  error(await lookup(a.login, pending.data.gsn), '4004');
+  error(await lookup(a.login, '999999'), '4004');
+  for (const id of ['bot-1', '0', '1.5', '9007199254740992']) error(await lookup(a.login, id), '4000');
+  assert.equal((await privateCommand(b, 'ready', { code, ready: true })).players[1].ready, true);
+});
+
+test('Friend requests enforce direction, retries, cancellation, decline and mutual acceptance', async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const a = await battleGuest(app);
+  const b = await app.post(guest());
+  success(await app.post(authenticated(b, 'user_nickupdate', { nickname: 'Partner' })));
+  const inbox = async login => success(await app.post(authenticated(login, 'friend_requests'))).requests;
+  const change = (from, to, action, requested_at = '', request_id = crypto.randomUUID()) =>
+    app.post(authenticated(from, 'friend_request', { target_gsn: to.data.gsn, action, requested_at, request_id }));
+  error(await change(a, a, 'send'), '4000');
+  error(await change(a, { data: { gsn: 'bot-1' } }, 'send'), '4000');
+  const first = success(await change(a, b, 'send', '', 'first'));
+  assert.equal(first.friend_status, 'outgoing');
+  assert.deepEqual(success(await change(a, b, 'send', '', 'first')), first);
+  assert.deepEqual(await inbox(b), [{ gsn: a.data.gsn, nickname: 'BattleHero' }]);
+  assert.deepEqual(await inbox(a), []);
+  error(await change(b, a, 'send'), '4090');
+  error(await change(a, b, 'accept', first.requested_at), '4090');
+  error(await change(b, a, 'cancel', first.requested_at), '4090');
+  error(await change(a, b, 'cancel', first.requested_at, 'first'), '4003');
+  assert.equal(success(await change(a, b, 'cancel', first.requested_at)).friend_status, 'none');
+  assert.equal(success(await change(a, b, 'send', '', 'first')).friend_status, 'none');
+  const second = success(await change(a, b, 'send'));
+  error(await change(b, a, 'accept', first.requested_at), '4090');
+  assert.equal(success(await change(b, a, 'decline', second.requested_at)).friend_status, 'none');
+  const third = success(await change(b, a, 'send'));
+  assert.equal(success(await change(a, b, 'accept', third.requested_at)).friend_status, 'friends');
+  assert.deepEqual(await inbox(a), []);
+  error(await change(b, a, 'cancel', third.requested_at), '4090');
+  assert.equal(success(await app.post(authenticated(b, 'player_profile', { target_gsn: a.data.gsn }))).friend_status, 'friends');
+});
+
+test('Friend presence is mutual, private, and follows room start, exit and reconnect', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'Alpha', 1);
+  const b = await matchClient(app, 'Beta', 1);
+  const other = await matchClient(app, 'Other', 1);
+  const leaked = [];
+  other.socket.on('FRIEND_PRESENCE', event => leaked.push(event));
+  const changes = [];
+  a.socket.on('FRIEND_PRESENCE', event => changes.push(event));
+  const pending = success(await app.post(authenticated(a.login, 'friend_request', {
+    action: 'send', target_gsn: b.request.gsn, request_id: 'send',
+  })));
+  const added = nextEvent(a.socket, 'FRIEND_PRESENCE');
+  const reverse = nextEvent(b.socket, 'FRIEND_PRESENCE');
+  success(await app.post(authenticated(b.login, 'friend_request', {
+    action: 'accept', target_gsn: a.request.gsn, requested_at: pending.requested_at, request_id: 'accept',
+  })));
+  const beta = status => ({ gsn: b.request.gsn, status });
+  assert.deepEqual(await added, beta('online'));
+  assert.deepEqual(await reverse, { gsn: a.request.gsn, status: 'online' });
+  const { code } = await privateCommand(b, 'create', { format: '1v1' });
+  await privateCommand(other, 'join', { code });
+  await privateCommand(other, 'ready', { code, ready: true });
+  const { roomid, map_idx } = await privateCommand(b, 'start', { code }, 'MATCH_INFO');
+  const started = nextEvent(a.socket, 'FRIEND_PRESENCE');
+  for (const c of [b, other]) c.socket.emit('JOIN_ROOM', { ...c.request, roomid, map_idx });
+  assert.deepEqual(await started, beta('in_battle'));
+  const finished = nextEvent(a.socket, 'FRIEND_PRESENCE');
+  b.socket.emit('LEAVE_ROOM', { roomid });
+  assert.deepEqual(await finished, beta('online'));
+  const left = nextEvent(a.socket, 'FRIEND_PRESENCE');
+  b.socket.disconnect();
+  assert.deepEqual(await left, beta('offline'));
+  const returned = nextEvent(a.socket, 'FRIEND_PRESENCE');
+  const reconnect = loginSocket(app, b.login.data);
+  assert.deepEqual(await nextEvent(reconnect, 'FRIEND_SNAPSHOT'), {
+    friends: [{ gsn: a.request.gsn, status: 'online' }],
+  });
+  await returned;
+  assert.deepEqual(changes, ['online', 'in_battle', 'online', 'offline', 'online'].map(beta));
+  assert.deepEqual(leaked, []);
+});
+
+test('Friend mailbox persists offline, notifies online, and resolves once without touching gifts', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'Alpha', 1);
+  const b = await app.post(guest());
+  success(await app.post(authenticated(b, 'user_nickupdate', { nickname: 'Beta' })));
+  const mail = async login => success(await app.post(authenticated(login, 'post_getpostlist',
+    { cur_page: '1', list_item_cnt: '100' })));
+  const change = async (from, to, action, requested_at = '', request_id = crypto.randomUUID()) =>
+    success(await app.post(authenticated(from, 'friend_request', {
+      target_gsn: to.data.gsn, action, requested_at, request_id,
+    })));
+  const initial = await mail(b);
+  const sent = await change(a.login, b, 'send', '', 'send-once');
+  await change(a.login, b, 'send', '', 'send-once');
+  assert.equal(success(await app.post(authenticated(b, 'check_lobby'))).user_info.post_cnt, '2');
+  const socket = loginSocket(app, b.data);
+  assert.deepEqual(await nextEvent(socket, 'MAILBOX_CHANGED'), { post_cnt: '2' });
+  const list = await mail(b);
+  assert.equal(list.post.length, 2);
+  const request = list.post[0];
+  assert.equal(request.friend_gsn, a.login.data.gsn);
+  assert.equal(request.requested_at, sent.requested_at);
+  assert.deepEqual(request.attachlist, []);
+  assert.match(request.contents, /Alpha/);
+  const post = pg => app.post(authenticated(b, pg, { post_seq: request.post_seq, request_id: crypto.randomUUID() }));
+  error(await app.post(authenticated(a.login, 'friend_mail', { post_seq: request.post_seq })), '4003');
+  error(await app.post(authenticated(b, 'friend_mail', { post_seq: initial.post[0].post_seq })), '4003');
+  const opened = success(await post('friend_mail'));
+  assert.equal(opened.gsn, a.login.data.gsn);
+  assert.equal(opened.friend_status, 'incoming');
+  assert.equal(opened.requested_at, sent.requested_at);
+  assert.deepEqual(success(await post('friend_mail')), opened);
+  assert.equal((await mail(b)).post[0].state, '1');
+  error(await post('post_receive'), '4003');
+  error(await post('post_postdelete'), '4003');
+  const removed = nextEvent(socket, 'MAILBOX_CHANGED');
+  await change(a.login, b, 'cancel', sent.requested_at);
+  assert.deepEqual(await removed, { post_cnt: '1' });
+  assert.deepEqual(await mail(b), initial);
+  error(await post('post_read'), '4003');
+  const incoming = nextEvent(socket, 'MAILBOX_CHANGED');
+  const second = await change(a.login, b, 'send');
+  error(await post('friend_mail'), '4003');
+  assert.deepEqual(await incoming, { post_cnt: '2' });
+  assert.equal((await change(b, a.login, 'decline', second.requested_at)).post_cnt, '1');
+  assert.deepEqual(await mail(b), initial);
+  assert.equal((await mail(a.login)).post.length, 1);
+  const third = await change(a.login, b, 'send');
+  const accepted = nextEvent(a.socket, 'MAILBOX_CHANGED');
+  await change(b, a.login, 'accept', third.requested_at, 'accept-once');
+  assert.deepEqual(await accepted, { post_cnt: '2' });
+  await change(b, a.login, 'accept', third.requested_at, 'accept-once');
+  assert.deepEqual(await mail(b), initial);
+  const notices = await mail(a.login);
+  assert.equal(notices.post.length, 2);
+  assert.match(notices.post[0].contents, /Beta .*accepted/);
+  assert.equal(notices.post[0].friend_gsn, undefined);
+  assert.deepEqual(notices.post[0].attachlist, []);
+});
+
+test('Friend list exposes only accepted peers in both directions and supports exact ID lookup', async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const a = await battleGuest(app);
+  const b = await app.post(guest());
+  const c = await app.post(guest());
+  const list = async login => success(await app.post(authenticated(login, 'friend_list'))).friends;
+  error(await app.post(authenticated(b, 'friend_list')), '4003');
+  error(await app.post(authenticated(a, 'friend_list', { gsn: b.data.gsn })), '4001');
+  for (const [login, nickname] of [[b, 'Partner'], [c, 'Alpha']]) {
+    success(await app.post(authenticated(login, 'user_nickupdate', { nickname })));
+    const found = success(await app.post(authenticated(login, 'player_profile', { target_gsn: a.data.gsn })));
+    assert.equal(found.friend_status, 'none');
+    const pending = success(await app.post(authenticated(login, 'friend_request', {
+      action: 'send', target_gsn: found.gsn, request_id: crypto.randomUUID(),
+    })));
+    assert.deepEqual(await list(login), []);
+    assert.ok(!(await list(a)).some(row => row.gsn === login.data.gsn));
+    success(await app.post(authenticated(a, 'friend_request', {
+      action: 'accept', target_gsn: login.data.gsn, requested_at: pending.requested_at, request_id: crypto.randomUUID(),
+    })));
+    assert.deepEqual(await list(login), [{ gsn: a.data.gsn, nickname: 'BattleHero' }]);
+  }
+  assert.deepEqual(await list(a), [
+    { gsn: c.data.gsn, nickname: 'Alpha' }, { gsn: b.data.gsn, nickname: 'Partner' },
+  ]);
+  const cards = success(await app.post(authenticated(a, 'friend_list', { details: '1' }))).friends;
+  const user = success(await app.post(authenticated(c, 'check_lobby'))).user_info;
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards[0], {
+    gsn: c.data.gsn, nickname: 'Alpha', rep_hero: user.rep_hero, trophy_sum: user.trophy_sum,
+  });
+});
+
+test('Friend requests enforce the 30 incoming and 100 accepted limits at the boundary', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hero-friend-limits-'));
+  const filename = path.join(directory, 'game.sqlite');
+  const app = await start(filename, productionOptions({ NODE_ENV: 'production', MULTIPLAYER_ENABLED: 'true' }));
+  const db = new DatabaseSync(filename);
+  t.after(async () => {
+    db.close();
+    await app.close();
+    fs.rmSync(directory, { recursive: true });
+  });
+  const app_version = process.env.MIN_APP_VERSION ?? '1.1.13';
+  const a = await battleGuest(app, { ...guest(), app_version });
+  const b = await app.post({ ...guest(), app_version });
+  success(await app.post(authenticated(b, 'user_nickupdate', { nickname: 'Partner' })));
+  const copy = db.prepare(`INSERT INTO accounts (member_id, tutorial_completed, state_json)
+    SELECT ?, 1, state_json FROM accounts WHERE gsn = ?`);
+  const add = db.prepare(`INSERT INTO friendships (low_gsn, high_gsn, requested_by, requested_at, accepted_at)
+    VALUES (?, ?, ?, 1, ?)`);
+  const target = Number(b.data.gsn);
+  for (let i = 0; i < 129; i++) {
+    const id = copy.run(`friend-${i}`, target).lastInsertRowid;
+    add.run(target, id, id, i < 30 ? null : 2);
+  }
+  const send = () => app.post(authenticated(a, 'friend_request', {
+    action: 'send', request_id: crypto.randomUUID(), target_gsn: b.data.gsn,
+  }));
+  error(await send(), '4092');
+  db.prepare('DELETE FROM friendships WHERE high_gsn = ?').run(target + 1);
+  const pending = success(await send());
+  assert.equal(success(await app.post(authenticated(b, 'friend_requests'))).requests.length, 30);
+  const accept = () => app.post(authenticated(b, 'friend_request', {
+    action: 'accept', request_id: crypto.randomUUID(), requested_at: pending.requested_at, target_gsn: a.data.gsn,
+  }));
+  db.prepare('UPDATE friendships SET accepted_at = 2 WHERE high_gsn = ?').run(target + 2);
+  error(await accept(), '4091');
+  db.prepare('DELETE FROM friendships WHERE high_gsn = ?').run(target + 2);
+  assert.equal(success(await accept()).friend_status, 'friends');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM friendships WHERE accepted_at IS NOT NULL').get().n, 100);
+  assert.equal(success(await app.post(authenticated(b, 'friend_list'))).friends.length, 100);
+});
+
+test('Player profiles preserve existing accounts, mutual friendship and blocks across startup', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hero-friends-'));
+  const filename = path.join(directory, 'game.sqlite');
+  const options = productionOptions({ NODE_ENV: 'production', MULTIPLAYER_ENABLED: 'true' });
+  let app = await start(filename);
+  const db = new DatabaseSync(filename);
+  t.after(async () => {
+    db.close();
+    if (app) await app.close();
+    fs.rmSync(directory, { recursive: true });
+  });
+  const app_version = process.env.MIN_APP_VERSION ?? '1.1.13';
+  const a = await battleGuest(app, { ...guest(), app_version });
+  const b = await app.post({ ...guest(), app_version });
+  success(await app.post(authenticated(b, 'user_nickupdate', { nickname: 'Partner' })));
+  const lookup = (from, to) => app.post(authenticated(from, 'player_profile', { target_gsn: to.data.gsn }));
+  error(await lookup(a, b), '4003');
+  await app.close();
+  app = null;
+  app = await start(filename, options);
+  const low = Number(a.data.gsn);
+  const high = Number(b.data.gsn);
+  const insert = db.prepare('INSERT INTO friendships (low_gsn, high_gsn, requested_by, requested_at) VALUES (?, ?, ?, 100)');
+  insert.run(low, high, high);
+  assert.throws(() => insert.run(high, low, low), /CHECK constraint/);
+  assert.throws(() => insert.run(low, high, low), /UNIQUE constraint/);
+  assert.equal(success(await lookup(a, b)).friend_status, 'incoming');
+  assert.equal(success(await lookup(b, a)).friend_status, 'outgoing');
+  const block = db.prepare('INSERT INTO friend_blocks (owner_gsn, blocked_gsn, blocked_at) VALUES (?, ?, 300)');
+  block.run(low, high);
+  assert.deepEqual(success(await app.post(authenticated(a, 'friend_requests'))).requests, []);
+  error(await app.post(authenticated(a, 'friend_request', {
+    target_gsn: b.data.gsn, action: 'accept', requested_at: '100', request_id: 'blocked',
+  })), '4004');
+  db.exec('DELETE FROM friend_blocks');
+  db.prepare('UPDATE friendships SET accepted_at = 200').run();
+  await app.close();
+  app = null;
+  app = await start(filename, options);
+  assert.equal(success(await lookup(a, b)).friend_status, 'friends');
+  assert.equal(success(await lookup(b, a)).friend_status, 'friends');
+  block.run(low, high);
+  for (const login of [a, b]) assert.deepEqual(success(await app.post(authenticated(login, 'friend_list'))).friends, []);
+  const blocked = loginSocket(app, b.data);
+  assert.deepEqual(await nextEvent(blocked, 'FRIEND_SNAPSHOT'), { friends: [] });
+  error(await lookup(a, b), '4004');
+  error(await lookup(b, a), '4004');
+});
+
+test('Room invites bind a friend and hero to the correct room, expire and invalidate on full or exit', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: 'true' }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'Alpha', 2);
+  const b = await matchClient(app, 'Beta', 2);
+  const c = await matchClient(app, 'Other', 2);
+  const target_gsn = b.request.gsn;
+  const { code } = await privateCommand(a, 'create', { format: '1v1' });
+  const errorEvent = 'MATCH_PRIVATE_ERROR';
+  const candidates = () => privateCommand(a, 'invite_list', { code }, 'MATCH_PRIVATE_FRIENDS');
+  const invite = async () => {
+    const received = nextEvent(b.socket, 'MATCH_PRIVATE_INVITE');
+    await privateCommand(a, 'invite', { code, target_gsn }, 'MATCH_PRIVATE_INVITED');
+    return received;
+  };
+  const pending = success(await app.post(authenticated(a.login, 'friend_request', {
+    action: 'send', target_gsn, request_id: 'send',
+  })));
+  await privateCommand(a, 'invite', { code, target_gsn }, errorEvent);
+  success(await app.post(authenticated(b.login, 'friend_request', {
+    action: 'accept', target_gsn: a.request.gsn, requested_at: pending.requested_at, request_id: 'accept',
+  })));
+  assert.deepEqual(await candidates(), { code, ids: [target_gsn] });
+  await privateCommand(c, 'invite', { code, target_gsn }, errorEvent);
+  await privateCommand(a, 'invite', { code: '000000', target_gsn }, errorEvent);
+  const first = await invite();
+  assert.deepEqual(first, {
+    invite_id: first.invite_id, code, channelno: 2, format: '1v1', nickname: 'Alpha',
+    count: 1, capacity: 2, seconds: 30,
+  });
+  assert.deepEqual((await candidates()).ids, []);
+  await privateCommand(a, 'invite', { code, target_gsn }, errorEvent);
+  await privateCommand(c, 'join', { code, invite_id: first.invite_id }, errorEvent);
+  await privateCommand(b, 'join', { code, invite_id: first.invite_id, char_selection: 999999 }, errorEvent);
+  const declined = await privateCommand(b, 'decline', { invite_id: first.invite_id }, 'MATCH_PRIVATE_INVITE_END');
+  assert.equal(declined.reason, 'declined');
+  await privateCommand(b, 'join', { code, invite_id: first.invite_id }, errorEvent);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const expired = await invite();
+  t.mock.timers.tick(30000);
+  await privateCommand(b, 'join', { code, invite_id: expired.invite_id }, errorEvent);
+  t.mock.timers.reset();
+  b.socket.emit('MATCH_REQUEST', b.request);
+  await nextEvent(b.socket, 'MATCH_WAITING');
+  assert.deepEqual((await candidates()).ids, []);
+  b.socket.emit('MATCH_CANCEL', {});
+  await nextEvent(b.socket, 'MATCH_CANCEL');
+  await invite();
+  const full = nextEvent(b.socket, 'MATCH_PRIVATE_INVITE_END');
+  await privateCommand(c, 'join', { code });
+  assert.equal((await full).reason, 'full');
+  await privateCommand(c, 'leave', { code }, 'MATCH_PRIVATE_CLOSED');
+  const final = await invite();
+  const joined = await privateCommand(b, 'join', { code, invite_id: final.invite_id });
+  assert.equal(joined.code, code);
+  assert.deepEqual(joined.players.map(player => player.gsn), [a.request.gsn, target_gsn]);
+  await privateCommand(b, 'leave', { code }, 'MATCH_PRIVATE_CLOSED');
+  await invite();
+  const left = nextEvent(b.socket, 'MATCH_PRIVATE_INVITE_END');
+  a.socket.disconnect();
+  assert.equal((await left).reason, 'left');
+});
+
+test('Private rooms enforce capacity, sides, host changes and lobby exclusivity', { timeout: 10000 }, async t => {
+  const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true' }));
+  t.after(() => app.close());
+  const a = await matchClient(app, 'Alpha', 1);
+  const b = await matchClient(app, 'Beta', 1);
+  const c = await matchClient(app, 'Gamma', 1);
+  const rejected = 'MATCH_PRIVATE_ERROR';
+  await privateCommand(a, 'create', { format: '3vAI', channelno: 3 }, rejected);
+  await privateCommand(a, 'create', { format: '4v4' }, rejected);
+  const { code } = await privateCommand(a, 'create', { format: '1v1' });
+  assert.match(code, /^\d{6}$/);
+  a.socket.emit('MATCH_REQUEST', a.request);
+  assert.equal((await nextEvent(a.socket, 'MATCH_ERROR')).code, '4003');
+  await privateCommand(a, 'start', { code }, rejected);
+  await privateCommand(b, 'join', { code: '000000' }, rejected);
+  assert.equal((await privateCommand(a, 'switch', { code })).players[0].side, 1);
+  const state = await privateCommand(b, 'join', { code });
+  assert.deepEqual(state.players.map(p => p.side), [1, 0]);
+  await privateCommand(c, 'join', { code }, rejected);
+  await privateCommand(b, 'switch', { code }, rejected);
+  await privateCommand(b, 'start', { code }, rejected);
+  await privateCommand(b, 'ready', { code, ready: true });
+  const promoted = nextEvent(b.socket, 'MATCH_PRIVATE_STATE');
+  a.socket.disconnect();
+  assert.deepEqual((await promoted).players.map(p => p.gsn), [b.request.gsn]);
+  await privateCommand(b, 'leave', { code }, 'MATCH_PRIVATE_CLOSED');
+  await privateCommand(c, 'join', { code }, rejected);
+  b.socket.emit('MATCH_REQUEST', b.request);
+  await nextEvent(b.socket, 'MATCH_WAITING');
+  await privateCommand(b, 'create', { format: '1v1' }, rejected);
+});
+
+for (const channelno of [1, 2]) {
+  for (const [format, count] of [['1v1', 2], ['2v2', 4], ['3v3', 6], ['3vAI', 3]]) {
+    test(`Private rooms mode ${channelno} ${format}: roster, handoff and no rewards`, { timeout: 10000 }, async t => {
+      const app = await start(':memory:', developmentOptions({ MULTIPLAYER_ENABLED: 'true', DEFENSE_PREVIEW: 'true' }));
+      t.after(() => app.close());
+      const clients = [];
+      for (let i = 0; i < count; i++) clients.push(await matchClient(app, `Player${i}`, channelno));
+      const [host, guest] = clients;
+      const { code } = await privateCommand(host, 'create', { format });
+      for (const client of clients.slice(1)) await privateCommand(client, 'join', { code });
+      await privateCommand(host, 'start', { code }, 'MATCH_PRIVATE_ERROR');
+      if (format === '3vAI') await privateCommand(guest, 'switch', { code }, 'MATCH_PRIVATE_ERROR');
+      for (const client of clients.slice(1)) {
+        const updated = nextEvent(host.socket, 'MATCH_PRIVATE_STATE');
+        await privateCommand(client, 'ready', { code, ready: true });
+        await updated;
+      }
+      const { roomid, userlist, map_idx } = await privateCommand(host, 'start', { code }, 'MATCH_INFO');
+      const ids = clients.map(c => c.request.gsn);
+      const roster = format === '3vAI' ? ids.flatMap((id, i) => [id, `bot-${2 * i + 1}`]) : ids;
+      assert.deepEqual(userlist.map(p => p.gsn), roster);
+      error(await app.post(authenticated(host.login, 'game_entryfee', {
+        room_id: roomid, mode: channelno, map_idx, play_char_id: 201001,
+      })), '4003');
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const starts = Promise.all(clients.map(c => nextEvent(c.socket, 'START')));
+      for (const c of clients) c.socket.emit('JOIN_ROOM', { roomid, map_idx, channelno, gsn: c.request.gsn });
+      const [startInfo] = await starts;
+      assert.deepEqual(startInfo.userlist, roster);
+      const startMs = Number(startInfo.start_ms);
+      t.mock.timers.setTime(startMs + 100);
+      const result = nextEvent(guest.socket, 'LEAVE_ROOM');
+      const events = [];
+      guest.socket.on('HISYNC', e => events.push(e));
+      const change = count > 2 && new Promise(resolve => guest.socket.on('HISYNC', e => {
+        if (e.tag === 'MASTER_CHANGED') resolve(e);
+      }));
+      host.socket.disconnect();
+      if (change) {
+        const handoff = await change;
+        assert.equal(handoff.master, ids[1]);
+        assert.deepEqual(handoff.actors.map(p => p.gsn), roster.filter(id => id.startsWith('bot-')));
+        if (channelno === 2) assert.equal(handoff.turrets.length, 8);
+        assert.ok(events.some(e => e.tag === 'LIFE' && e.gsn === ids[0] && e.hp === 0));
+        t.mock.timers.setTime(startMs + 6500);
+        const move = { roomid, tag: 'MOVE', gsn: format === '3vAI' ? 'bot-1' : ids[1], cPos: { x: 0, y: 0, z: 0 } };
+        guest.socket.emit('HIPASS', move);
+        assert.equal((await nextEvent(clients[2].socket, 'HIPASS')).gsn, move.gsn);
+        t.mock.timers.setTime(startMs + startInfo.play_seconds * 1000);
+      }
+      const receipt = await result;
+      assert.equal(receipt.friendly, true);
+      assert.equal(receipt.win, count === 2 ? 1 : 3);
+      assert.equal(receipt.reward, undefined);
+      assert.ok(!events.some(e => e.tag === 'BOT_TAKEOVER' || e.tag === 'RESPAWN'));
+    });
+  }
 }
 
 async function startRoyaleRoom(room, clients) {
@@ -1227,8 +1707,18 @@ test('Hybrid matchmaking offers solo in all modes without a combat room and sett
     assert.equal(app.io.of('/').adapter.rooms.has(room.roomid), false);
     const fields = battleFields(mode, { room_id: room.roomid, map_idx: String(room.map_idx) });
     const post = (pg, extra) => app.post(authenticated(login, pg, { ...fields, ...extra }));
-    return { socket, request, post, fields, mode };
+    return { socket, request, post, fields, mode, login };
   }));
+  const [first, friend] = clients;
+  const sent = success(await app.post(authenticated(first.login, 'friend_request', {
+    action: 'send', target_gsn: friend.request.gsn, request_id: 'hybrid-send',
+  })));
+  const added = nextEvent(friend.socket, 'FRIEND_PRESENCE');
+  success(await app.post(authenticated(friend.login, 'friend_request', {
+    action: 'accept', target_gsn: first.request.gsn, requested_at: sent.requested_at, request_id: 'hybrid-accept',
+  })));
+  assert.equal((await added).status, 'online');
+  const playing = nextEvent(friend.socket, 'FRIEND_PRESENCE');
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now });
   error(await clients[0].post('game_entryfee', clients[1].fields), '4003');
@@ -1241,6 +1731,8 @@ test('Hybrid matchmaking offers solo in all modes without a combat room and sett
     assert.equal(Number((await lobby()).jewel), before - (mode === 3 ? 1 : 0));
     error(await post('game_singleresult'), '4003');
   }
+  assert.deepEqual(await playing, { gsn: first.request.gsn, status: 'in_battle' });
+  const ended = nextEvent(friend.socket, 'FRIEND_PRESENCE');
   t.mock.timers.setTime(now + 10000);
   error(await clients[2].post('game_singleresult', { total_kill: '8' }), '4000');
   for (const { post } of clients) {
@@ -1248,6 +1740,7 @@ test('Hybrid matchmaking offers solo in all modes without a combat room and sett
     assert.deepEqual(success(await post('game_singleresult')), receipt);
     error(await post('game_singleresult', { total_kill: '1' }), '4003');
   }
+  assert.deepEqual(await ended, { gsn: first.request.gsn, status: 'online' });
   const { socket, request } = clients[0];
   t.mock.timers.reset();
   socket.emit('MATCH_REQUEST', { ...request, local_bots: true });

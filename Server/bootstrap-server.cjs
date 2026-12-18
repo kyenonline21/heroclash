@@ -97,6 +97,14 @@ function createBootstrapServer({
       config.api = 'http://127.0.0.1:3100/mph';
     }
     config.multiplayer_enabled = multiplayerEnabled;
+    if (multiplayerEnabled) {
+      config.private_rooms = true;
+      config.player_profiles = true;
+      config.friend_requests = true;
+      config.friend_list = true;
+      config.friend_presence = true;
+      config.room_invites = true;
+    }
     config.multiplayer_modes = multiplayerEnabled && (productionMultiplayer || defensePreview) ? [1, 2] : [1];
     config.battle_royale_preview = multiplayerEnabled && (productionMultiplayer || royalePreview);
     if (config.battle_royale_preview) config.multiplayer_modes.push(3);

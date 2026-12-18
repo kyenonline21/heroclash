@@ -1,6 +1,7 @@
 const { randomInt, randomUUID } = require('node:crypto');
 const { createTeamJam, createDefenseCombat, createRoyaleCombat } = require('./team-jam.cjs');
 const { royaleSpawns } = require('./battle-royale.cjs');
+const { createPrivateRooms, finishFriendly, leaveFriendly } = require('./private-rooms.cjs');
 const simulationMs = 50;
 
 function vector(value) {
@@ -91,7 +92,7 @@ function logRoom(room, event, reason) {
     + ` humans=${room.members.length} bots=${room.bots.size}${ready}${reason ? ` reason=${reason}` : ''}`);
 }
 
-function createMatchmaking(io, api, config, tables) {
+function createMatchmaking(io, api, config, tables, battleChanged, playerSocket) {
   const { match_timeout: timeoutSeconds, max_real_players: maxPlayers } = config;
   // Ctr_Chr.SetNickName displays only the first 12 characters.
   const displayKey = (name) => name.slice(0, 12).toLowerCase();
@@ -104,6 +105,7 @@ function createMatchmaking(io, api, config, tables) {
     queues.set(channelno, { channelno, slots, capacity: Math.min(maxPlayers, slots), waiting: new Map() });
   }
   const rooms = new Map();
+  const registerPrivate = createPrivateRooms(api, config, queueFor, startBattle, playerSocket);
 
   function queueFor(socket) {
     return [...queues.values()].find((queue) => queue.waiting.has(socket));
@@ -143,7 +145,12 @@ function createMatchmaking(io, api, config, tables) {
       for (const { socket } of entries) socket.emit('MATCH_TIMEOUT', {});
       return;
     }
-    const roomid = randomUUID();
+    startBattle(channelno, entries);
+  }
+
+  function startBattle(channelno, entries, format) {
+    const slots = format ? (format === '3vAI' ? 6 : entries.length) : queues.get(channelno).slots;
+    const roomid = (format ? 'friendly-' : '') + randomUUID();
     const members = entries.map((entry) => entry.socket);
     const profiles = entries.map((entry) => entry.player);
     const names = [...botNames.keys()].filter(key => !profiles.some(p => displayKey(p.nickname) === key));
@@ -152,8 +159,8 @@ function createMatchmaking(io, api, config, tables) {
       ? tables.get('CharacterTable').filter(hero => hero.Type === 0 && hero.ViewType === 1).map(hero => hero.CharacterID)
       : [201001, 201002, 201003, 201004, 201007, 202001];
     const heroes = pool.filter((id) => !profiles.some((player) => player.char_id === id));
-    for (let slot = entries.length; config.allow_bot_fill && slot < slots; slot++) {
-      const gsn = `bot-${slot}`;
+    for (let slot = entries.length; (format || config.allow_bot_fill) && slot < slots; slot++) {
+      const gsn = `bot-${format === '3vAI' ? 2 * (slot - entries.length) + 1 : slot}`;
       const { NickName, CountryCode } = botNames.get(names.splice(randomInt(names.length), 1)[0]);
       bots.add(gsn);
       profiles.push({
@@ -161,9 +168,13 @@ function createMatchmaking(io, api, config, tables) {
         health_lv: 0, primary_lv: 0, super_lv: 0,
       });
     }
+    if (format === '3vAI') {
+      const opponents = profiles.splice(entries.length);
+      opponents.forEach((bot, i) => profiles.splice(2 * i + 1, 0, bot));
+    }
     const room = {
       roomid, channelno, members, map_idx: randomInt(3), ready: new Set(), started: false,
-      profiles, bots, master: profiles[0].gsn,
+      profiles, bots, master: profiles[0].gsn, format,
       moveBatch: entries.every(entry => entry.moveBatch),
       timer: setTimeout(() => release(room, 'room_timeout'), 30000),
     };
@@ -179,12 +190,17 @@ function createMatchmaking(io, api, config, tables) {
     }
     io.to(roomid).emit('MATCH_INFO', {
       roomid, channelno, map_idx: room.map_idx, userlist: room.profiles,
+      ...(format && { format }),
     });
     logRoom(room, 'matched');
   }
 
   function leaveRoom(room, socket, reason, receipt) {
     delete socket.data.roomid;
+    if (room.started) {
+      socket.data.inBattle = false;
+      if (socket.connected) battleChanged(socket.data.gsn);
+    }
     socket.leave(room.roomid);
     if (socket.connected) {
       socket.emit(room.started ? 'LEAVE_ROOM' : 'MATCH_CANCEL', {
@@ -218,6 +234,10 @@ function createMatchmaking(io, api, config, tables) {
 
   function settle(room, result) {
     if (!result && room.channelno !== 3) return true;
+    if (room.format) {
+      finishFriendly(room, result, release);
+      return false;
+    }
     if (!result && !room.members.some(socket => socket.connected && !room.game.isAlive(socket.data.gsn))) return true;
     const settled = room.members.filter(socket => socket.connected && (result || !room.game.isAlive(socket.data.gsn)));
     const participants = settled.map(socket => socket.data.gsn);
@@ -251,12 +271,13 @@ function createMatchmaking(io, api, config, tables) {
   }
 
   return function register(socket) {
+    const dismissInvite = registerPrivate(socket);
     function error(code, message) {
       socket.emit('MATCH_ERROR', { code, message });
     }
 
     socket.on('MATCH_REQUEST', (request) => {
-      if (socket.data.roomid || queueFor(socket)) {
+      if (socket.data.roomid || socket.data.lobby || queueFor(socket)) {
         return error('4003', 'Already waiting or matched.');
       }
       if (request?.gsn !== socket.data.gsn) {
@@ -280,6 +301,7 @@ function createMatchmaking(io, api, config, tables) {
         queue.deadline = Date.now() + timeoutSeconds * 1000;
         queue.timer = setTimeout(formRoom, timeoutSeconds * 1000, queue);
       }
+      dismissInvite();
       waiting.set(socket, { socket, player, localBots: request.local_bots === true, moveBatch: request.move_batch === true });
       if (waiting.size === queue.capacity) formRoom(queue);
       else publishQueue(queue, 'joined');
@@ -303,13 +325,15 @@ function createMatchmaking(io, api, config, tables) {
       const defense = room.channelno === 2;
       const royale = room.channelno === 3;
       try {
-        api.registerRoomBattle(room.roomid, room.channelno, room.map_idx, room.profiles.filter((p) => !room.bots.has(p.gsn)));
+        if (!room.format) api.registerRoomBattle(room.roomid, room.channelno, room.map_idx, room.profiles.filter((p) => !room.bots.has(p.gsn)));
       } catch (error) {
         console.error('Multiplayer battle registration failed:', error);
         return release(room, 'registration_failed');
       }
       const playSeconds = tables.get('BattleModeTable').find((mode) => mode.ModeID === room.channelno).PlayTime;
       room.started = true;
+      for (const member of room.members) member.data.inBattle = true;
+      for (const member of room.members) battleChanged(member.data.gsn);
       clearTimeout(room.timer);
       const delay = 1500;
       room.startMs = Date.now() + delay;
@@ -364,6 +388,7 @@ function createMatchmaking(io, api, config, tables) {
         return release(room, reason);
       }
       if (!advance(room, now) || socket.data.roomid !== room.roomid) return;
+      if (room.format) return leaveFriendly(room, socket, reason, leaveRoom, release, io, now);
       if (!config.allow_bot_fill || (room.channelno !== 3 && (reason === 'left' || room.members.length === 1))) {
         return release(room, reason);
       }
