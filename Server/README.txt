@@ -138,7 +138,9 @@ bots split pickups, sidestep at close range and seek clear firing lines.
 Below 30% HP bots seek cover until reaching 75%, firing only at exposed
 threats within 3 units. The opposing countdown overrides recovery for
 hunters. At 30-60% HP outside recovery bots keep their distance. Idle
-bots patrol around the center rather than waiting on one spot.
+bots patrol around the center rather than waiting on one spot. Each bot
+has its own movement timing and steers away from teammates within 1.8
+units when there is room to pass without crossing walls.
 
 BATTLE ROYALE (mode 3, Dev realtime combat preview)
   MULTIPLAYER_ENABLED=true BATTLE_ROYALE_PREVIEW=true MAX_REAL_PLAYERS=8 node Server/bootstrap-server.cjs --dev

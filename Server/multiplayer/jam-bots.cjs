@@ -113,10 +113,11 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
     return best;
   }
 
-  function patrol(current, brain) {
+  function patrol(player, brain) {
+    const current = player.position;
     if (!brain.patrol || distance(current, brain.patrol) < 0.5) {
-      const bearing = Math.random() * Math.PI * 2;
-      const radius = 1.5 + Math.random() * 1.5;
+      const bearing = (Math.random() + Math.floor(player.slot / 2) / 3) * Math.PI * 2;
+      const radius = 1.5 + Math.random() * 2;
       brain.patrol = { x: radius * Math.cos(bearing), y: radius * Math.sin(bearing) };
     }
     return brain.patrol;
@@ -128,7 +129,8 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
       ...tables.get('ShotTypeTable').find(s => s.ShotID === hero[`${kind}_ShotID`]),
       radius: tables.get('BulletTypeTable').find(b => b.BulletID === hero[`${kind}_BulletID`]).BulletRange,
     }));
-    return { hero, weapons, fireAt: now, skillAt: now + hero.Super_ReloadTime * 1000, planAt: now, path: [] };
+    return { hero, weapons, fireAt: now, skillAt: now + hero.Super_ReloadTime * 1000, planAt: now, path: [],
+      strafe: Math.random() < 0.5 ? 1 : -1, turnAt: now };
   }
 
   function canFire(player, brain, enemy, wID, now) {
@@ -258,26 +260,69 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
         const d = distance(current, gem);
         if (d >= best) continue;
         // Let the closest available teammate collect while the others engage.
-        if (players.some(ally => ally !== player && bots.has(ally.gsn) && ally.side === player.side
-            && ally.hp && ally.position && ally.gems < 8 && !brains.get(ally)?.resting
-            && distance(ally.position, gem) < d)) continue;
+        if (players.some(ally => {
+          if (ally === player || !bots.has(ally.gsn) || ally.side !== player.side || !ally.hp
+              || !ally.position || ally.gems >= 8 || brains.get(ally)?.resting) return false;
+          const other = distance(ally.position, gem);
+          return other < d || (other === d && ally.slot < player.slot);
+        })) continue;
         best = d;
         pickup = gem;
       }
       if (pickup) return pickup;
-      if (nearest >= 7) return patrol(current, brain);
+      if (nearest >= 7) return patrol(player, brain);
     }
     const goal = brain.target.position;
     const d = distance(current, goal);
     if (!d || d > range * 0.5 || !clear(map, current, goal, true)) return goal;
-    const side = (Math.floor(now / 1200) + Math.floor(player.slot / 2)) % 2 ? 1 : -1;
-    for (const offset of [side, -side]) {
+    if (now >= brain.turnAt) {
+      brain.strafe *= -1;
+      brain.turnAt = now + 650 + Math.random() * 1000;
+    }
+    for (const offset of [brain.strafe, -brain.strafe]) {
       const step = { x: current.x + offset * (goal.y - current.y) / d,
         y: current.y - offset * (goal.x - current.x) / d };
       if (Math.abs(step.x) <= 9 && Math.abs(step.y) <= 19 && clear(map, current, step)
           && clear(map, step, goal, true)) return step;
     }
     return current;
+  }
+
+  function steer(player, next) {
+    const current = player.position;
+    let dx = 0, dy = 0;
+    for (const ally of players) {
+      if (ally === player || ally.side !== player.side || !ally.hp || !ally.position) continue;
+      const d = distance(current, ally.position);
+      if (d >= 1.8 || !clear(map, current, ally.position)) continue;
+      if (d < 0.01) {
+        dx += player.slot < ally.slot ? -2 : 2;
+      } else {
+        const push = (1.8 - d) * 1.5 / d;
+        dx += (current.x - ally.position.x) * push;
+        dy += (current.y - ally.position.y) * push;
+      }
+    }
+    if (!dx && !dy) return next;
+    if (next) {
+      const scale = 1 / Math.max(1, distance(current, next));
+      const forwardX = (next.x - current.x) * scale, forwardY = (next.y - current.y) * scale;
+      // When directly behind a teammate, pass to one side instead of braking in place.
+      if (dx * forwardX + dy * forwardY < -0.5 && Math.abs(dx * forwardY - dy * forwardX) < 0.5) {
+        dx -= forwardY;
+        dy += forwardX;
+      }
+      dx += forwardX;
+      dy += forwardY;
+    }
+    // Keep the waypoint reachable after sidestepping, particularly at tight corners.
+    const length = Math.hypot(dx, dy);
+    if (length < 0.01) return undefined;
+    const scale = Math.min(1, 0.5 / length);
+    const probe = { x: current.x + dx * scale, y: current.y + dy * scale };
+    if (Math.abs(probe.x) > 9 || Math.abs(probe.y) > 19 || !clear(map, current, probe)
+        || (next && !clear(map, probe, next))) return next;
+    return probe;
   }
 
   return function step(now) {
@@ -297,13 +342,13 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
       const recovering = player.hp < player.maxHp * (brain.recovering ? 0.75 : 0.3);
       if (now >= brain.planAt || brain.recovering !== recovering) {
         brain.recovering = recovering;
-        brain.planAt = now + 400;
+        brain.planAt = now + 300 + Math.random() * 200;
         brain.path = route(map, current, goalFor(player, brain, now));
       }
       const path = brain.path;
       while (path.length && distance(current, path.at(-1)) < 0.01) path.pop();
       while (path.length > 1 && clear(map, current, path.at(-2))) path.pop();
-      const next = path.at(-1);
+      const next = steer(player, path.at(-1));
       const speed = brain.hero.Speed * (now < player.speedUntil ? player.speedRate : 1);
       const fraction = next ? Math.min(1, speed * dt / distance(current, next)) : 0;
       const cPos = fraction > 0 ? { x: current.x + (next.x - current.x) * fraction,

@@ -2813,6 +2813,46 @@ test('Staging Team Jam healthy bots patrol instead of stopping at the empty cent
   assert.ok(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.y > 0);
 });
 
+test('Staging Team Jam teammates separate even when stacked and chasing the same opponent', t => {
+  t.mock.method(Math, 'random', () => 0.5);
+  for (let map = 0; map < 3; map++) {
+    const { game } = teamJam(['A', 'B', 'C']);
+    const positions = new Map();
+    for (const gsn of ['A', 'B', 'C']) {
+      const cPos = { x: 0, y: gsn === 'B' ? 3 : -3 };
+      game.action({ tag: 'MOVE', gsn, cPos }, 6000);
+      positions.set(gsn, cPos);
+    }
+    game.enableJamBots(new Set(['A', 'C']), map, packet => {
+      for (const { gsn, cPos } of packet.moves ?? []) {
+        const last = positions.get(gsn);
+        assert.ok(Math.hypot(cPos.x - last.x, cPos.y - last.y) <= 0.116);
+        positions.set(gsn, cPos);
+      }
+    });
+    for (let now = 6050; now <= 8000; now += 50) {
+      game.stepBots(now);
+      const a = positions.get('A'), c = positions.get('C');
+      if (now >= 6500) assert.ok(Math.hypot(a.x - c.x, a.y - c.y) > 1, `map ${map} at ${now}`);
+    }
+    assert.ok(positions.get('A').y > -1 && positions.get('C').y > -1);
+  }
+});
+
+test('Staging Team Jam patrols spread out even with identical random draws', t => {
+  t.mock.method(Math, 'random', () => 0.5);
+  const { game } = teamJam(['A', 'B', 'C']);
+  const positions = new Map();
+  for (const gsn of ['A', 'C']) {
+    game.action({ tag: 'MOVE', gsn, cPos: { x: 0, y: gsn === 'A' ? 1 : -1 } }, 6000);
+  }
+  game.enableJamBots(new Set(['A', 'C']), 0, packet => {
+    for (const move of packet.moves ?? []) positions.set(move.gsn, move.cPos);
+  });
+  for (let now = 6050; now <= 8000; now += 50) game.stepBots(now);
+  assert.ok(positions.get('A').x < -1 && positions.get('C').x > 1);
+});
+
 test('Staging Team Jam carrier retreats toward home while firing at a pursuer', () => {
   const { game, collectTen } = teamJam();
   collectTen();
