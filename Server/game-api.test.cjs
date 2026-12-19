@@ -2723,12 +2723,12 @@ function teamJam(ids = ['A', 'B']) {
   }));
   const events = [];
   const game = createTeamJam(profiles, tables, 0, 180000, (event) => events.push(event));
-  function collectTen() {
+  function collectTen(collector) {
     for (let i = 0; i < 10; i++) {
       const time = 100 + i * 10000;
       game.tick(time);
       const gem = events.findLast((event) => event.tag === 'SPAWNJAM');
-      const gsn = ids[(i * 2) % ids.length];
+      const gsn = collector ?? ids[(i * 2) % ids.length];
       for (const actor of ids) {
         game.action({ tag: 'MOVE', sender: 'A', gsn: actor, cPos: actor === gsn ? gem : { x: 6, y: 0 } }, time);
       }
@@ -2738,6 +2738,47 @@ function teamJam(ids = ['A', 'B']) {
   }
   return { game, events, collectTen };
 }
+
+test('Staging Team Jam carrier retreats toward home while firing at a pursuer', () => {
+  const { game, collectTen } = teamJam();
+  collectTen();
+  const packets = [];
+  game.action({ tag: 'MOVE', gsn: 'A', cPos: { x: -6, y: -17 } }, 90400);
+  game.action({ tag: 'MOVE', gsn: 'B', cPos: { x: -2, y: -17 } }, 90400);
+  game.enableJamBots(new Set(['A']), 0, packet => packets.push(packet));
+  game.stepBots(90500);
+  assert.ok(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.y < -17);
+  assert.equal(packets.find(p => p.tag === 'FIRE').dPos.x, -2);
+});
+
+test('Staging Team Jam hunter prioritizes the countdown carrier over a nearer enemy', () => {
+  const { game, collectTen } = teamJam(['A', 'B', 'C']);
+  collectTen('A');
+  const packets = [];
+  for (const [gsn, x, y] of [['A', 3, 0], ['B', -2.6, 0], ['C', -2.6, 4.3]]) {
+    game.action({ tag: 'MOVE', gsn, cPos: { x, y } }, 90400);
+  }
+  game.enableJamBots(new Set(['B']), 0, packet => packets.push(packet));
+  game.stepBots(90500);
+  assert.equal(packets.find(p => p.tag === 'FIRE').dPos.x, 3);
+  assert.ok(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.x > -2.6);
+});
+
+test('Staging Team Jam bots sidestep in close combat and shoot past an obstructed target', () => {
+  const { game } = teamJam(['A', 'B', 'C']);
+  const packets = [];
+  for (const [gsn, x, y] of [['A', 4, 0], ['B', 4, 2], ['C', 7, 2]]) {
+    game.action({ tag: 'MOVE', gsn, cPos: { x, y } }, 6000);
+  }
+  game.enableJamBots(new Set(['B']), 0, packet => packets.push(packet));
+  game.stepBots(6100);
+  assert.notEqual(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.x, 4);
+  game.action({ tag: 'MOVE', gsn: 'B', cPos: { x: 4, y: 0 } }, 8000);
+  game.action({ tag: 'MOVE', gsn: 'A', cPos: { x: 6.5, y: 0 } }, 8000);
+  game.action({ tag: 'MOVE', gsn: 'C', cPos: { x: 0, y: 0 } }, 8000);
+  game.stepBots(8100);
+  assert.equal(packets.findLast(p => p.tag === 'FIRE').dPos.x, 0);
+});
 
 test('Staging Team Jam bots navigate all maps, take gems and resolve shots without client contacts', t => {
   t.mock.method(Math, 'random', () => 0.5);

@@ -93,19 +93,34 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
     return { hero, weapons, fireAt: now, skillAt: now + hero.Super_ReloadTime * 1000, planAt: now, path: [] };
   }
 
-  function fire(player, brain, enemy, now) {
-    if (!enemy || now < brain.fireAt) return;
+  function canFire(player, brain, enemy, wID, now) {
+    const attack = player.attacks[wID], spec = brain.weapons[wID];
+    if (attack.mine || attack.summon || (wID && now < brain.skillAt)) return false;
+    if (!attack.damage && attack.heal) return player.hp < player.maxHp;
+    return distance(player.position, enemy.position) <= (spec.ShotRange || spec.radius)
+      && (spec.ShotShape === 4 || spec.ShotShape === 0 || clear(map, player.position, enemy.position, true));
+  }
+
+  function fire(player, brain, preferred, now) {
+    if (!preferred || now < brain.fireAt) return;
+    let enemy, wID;
+    for (const other of players) {
+      if (!other.hp || !other.position || other.side === player.side || now < (other.shieldUntil || start + 5000)) continue;
+      const weapon = canFire(player, brain, other, 1, now) ? 1 : 0;
+      if (!weapon && !canFire(player, brain, other, 0, now)) continue;
+      if (!enemy || other === preferred || distance(player.position, other.position) < distance(player.position, enemy.position)) {
+        enemy = other;
+        wID = weapon;
+        if (other === preferred) break;
+      }
+    }
+    if (!enemy) return;
     const origin = player.position;
-    const wID = now >= brain.skillAt ? 1 : 0;
     const spec = brain.weapons[wID], attack = player.attacks[wID];
     const heal = !attack.damage && attack.heal;
     const target = heal ? player.position : enemy.position;
     const range = spec.ShotRange || spec.radius;
     const arc = spec.ShotShape === 4 || spec.ShotShape === 0;
-    if (distance(origin, target) > range || (!arc && !clear(map, origin, target, true)) || attack.mine || attack.summon) {
-      if (wID) brain.skillAt = now + 1000;
-      return;
-    }
     const cPos = { x: origin.x, y: origin.y, z: angle(origin, enemy.position) };
     const dPos = { x: target.x, y: target.y, z: 0 };
     const idx = (player.lastShot || 0) + 1;
@@ -160,6 +175,55 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
     }
   }
 
+  function goalFor(player, brain, now) {
+    const current = player.position;
+    let nearest = Infinity, enemy, carrier, enemyScore = 0;
+    for (const other of players) {
+      if (other.side === player.side || !other.hp) continue;
+      enemyScore += other.gems;
+      if (!other.position) continue;
+      const d = distance(current, other.position);
+      if (d < nearest) {
+        nearest = d;
+        enemy = other;
+      }
+      if (!carrier || other.gems > carrier.gems
+          || (other.gems === carrier.gems && d < distance(current, carrier.position))) carrier = other;
+    }
+    // Apply Unity's allied carrier rule symmetrically: there is no local team on the server.
+    const retreat = player.gems >= 8;
+    const hunt = player.gems < 3 && enemyScore >= 10 && carrier && nearest >= 4;
+    brain.target = hunt ? carrier : enemy;
+    if (retreat) return spawn(map, player.slot);
+
+    if (!hunt) {
+      let pickup, best = Infinity;
+      for (const gem of gems.values()) {
+        const d = distance(current, gem);
+        if (d >= best) continue;
+        // Let the closest available teammate collect while the others engage.
+        if (players.some(ally => ally !== player && bots.has(ally.gsn) && ally.side === player.side
+            && ally.hp && ally.position && ally.gems < 8 && distance(ally.position, gem) < d)) continue;
+        best = d;
+        pickup = gem;
+      }
+      if (pickup) return pickup;
+      if (nearest >= 7) return center;
+    }
+    const goal = brain.target.position;
+    const spec = brain.weapons[0];
+    const d = distance(current, goal);
+    if (!d || d > (spec.ShotRange || spec.radius) * 0.5 || !clear(map, current, goal, true)) return goal;
+    const side = (Math.floor(now / 1200) + Math.floor(player.slot / 2)) % 2 ? 1 : -1;
+    for (const offset of [side, -side]) {
+      const step = { x: current.x + offset * (goal.y - current.y) / d,
+        y: current.y - offset * (goal.x - current.x) / d };
+      if (Math.abs(step.x) <= 9 && Math.abs(step.y) <= 19 && clear(map, current, step)
+          && clear(map, step, goal, true)) return step;
+    }
+    return current;
+  }
+
   return function step(now) {
     const dt = Math.min(100, now - previous) / 1000;
     previous = now;
@@ -174,29 +238,9 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
       if (!brains.has(player)) brains.set(player, makeBrain(player, now));
       const brain = brains.get(player);
       const current = player.position ??= spawn(map, player.slot);
-      let enemy, nearest = Infinity;
-      for (const other of players) {
-        if (other.side === player.side || !other.hp || !other.position) continue;
-        const d = distance(current, other.position);
-        if (d < nearest) {
-          nearest = d;
-          enemy = other;
-        }
-      }
       if (now >= brain.planAt) {
         brain.planAt = now + 400;
-        let goal = nearest < 7 ? enemy.position : center;
-        let best = Infinity;
-        for (const gem of gems.values()) {
-          const d = distance(current, gem);
-          if (d < best) {
-            best = d;
-            goal = gem;
-          }
-        }
-        if (!gems.size && nearest < Math.max(1.5, brain.weapons[0].ShotRange * 0.6)
-            && clear(map, current, goal, true)) goal = current;
-        brain.path = route(map, current, goal);
+        brain.path = route(map, current, goalFor(player, brain, now));
       }
       const path = brain.path;
       while (path.length && distance(current, path.at(-1)) < 0.01) path.pop();
@@ -212,7 +256,7 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
         if (action({ tag: 'MOVE', ...move }, now)) moves.push(move);
         brain.stopped = !fraction;
       }
-      fire(player, brain, enemy, now);
+      fire(player, brain, brain.target, now);
     }
     if (moves.length) send({ tag: 'MOVE_BATCH', moves });
   };

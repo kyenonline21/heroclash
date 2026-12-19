@@ -130,6 +130,12 @@ Look for [Match] mode SOLO, SOLO START and SOLO CLOSED (result accepted).
 An abandoned local game has no result event. Check two simultaneous players
 still produce MATCH_INFO and JOIN/START before rolling out the new client.
 
+In public Staging Team Jam with at least two players, all clients must send
+jam_server_bots and move_batch for server bot control. Bots carrying 8+ gems
+retreat while defending themselves. At 10 opposing gems, bots holding fewer
+than 3 pursue the largest carrier unless threatened within 4 units. Other
+bots split pickups, sidestep at close range and seek clear firing lines.
+
 BATTLE ROYALE (mode 3, Dev realtime combat preview)
   MULTIPLAYER_ENABLED=true BATTLE_ROYALE_PREVIEW=true MAX_REAL_PLAYERS=8 node Server/bootstrap-server.cjs --dev
 With the preview enabled, MAX_REAL_PLAYERS defaults to 8 (team queues
