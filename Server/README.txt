@@ -135,6 +135,10 @@ jam_server_bots and move_batch for server bot control. Bots carrying 8+ gems
 retreat while defending themselves. At 10 opposing gems, bots holding fewer
 than 3 pursue the largest carrier unless threatened within 4 units. Other
 bots split pickups, sidestep at close range and seek clear firing lines.
+Below 30% HP bots seek cover until reaching 75%, firing only at exposed
+threats within 3 units. The opposing countdown overrides recovery for
+hunters. At 30-60% HP outside recovery bots keep their distance. Idle
+bots patrol around the center rather than waiting on one spot.
 
 BATTLE ROYALE (mode 3, Dev realtime combat preview)
   MULTIPLAYER_ENABLED=true BATTLE_ROYALE_PREVIEW=true MAX_REAL_PLAYERS=8 node Server/bootstrap-server.cjs --dev

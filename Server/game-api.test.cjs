@@ -2739,6 +2739,80 @@ function teamJam(ids = ['A', 'B']) {
   return { game, events, collectTen };
 }
 
+function woundJamBot(game, hits, now = 6000, map = 0) {
+  game.action({ tag: 'MOVE', gsn: 'A', cPos: { x: 0, y: 0 } }, now);
+  for (let i = 1; i <= hits; i++) {
+    const idx = i * 10;
+    assert.ok(game.action({ tag: 'FIRE', gsn: 'B', idx, wID: 0, cPos: { x: 0, y: 4 } }, now));
+    assert.ok(game.contact('B', { gsn: 'A', idx, wID: 0 }, now));
+  }
+  const packets = [];
+  game.enableJamBots(new Set(['A']), map, packet => packets.push(packet));
+  return packets;
+}
+
+test('Staging Team Jam bots seek cover and preserve passive healing until 75% HP', () => {
+  const { game, events } = teamJam();
+  const packets = woundJamBot(game, 7);
+  game.action({ tag: 'MOVE', gsn: 'B', cPos: { x: 0, y: 18 } }, 6000);
+  for (let now = 6050; now <= 11500; now += 50) game.stepBots(now);
+  const cover = packets.findLast(p => p.tag === 'MOVE_BATCH').moves[0].cPos;
+  assert.ok(cover.y < -5.5);
+  game.action({ tag: 'MOVE', gsn: 'B', cPos: { x: cover.x + 4, y: cover.y } }, 11600);
+  for (const now of [12000, 13500, 15000]) {
+    game.tick(now);
+    game.stepBots(now);
+    const hp = events.findLast(e => e.tag === 'LIFE' && e.gsn === 'A').hp;
+    assert.equal(packets.some(p => p.tag === 'FIRE'), hp >= 975);
+  }
+  assert.equal(events.findLast(e => e.tag === 'LIFE' && e.gsn === 'A').hp, 1030);
+});
+
+test('Staging Team Jam wounded bots keep distance and defend against close pursuers', () => {
+  for (const hits of [5, 7]) {
+    const { game } = teamJam();
+    const packets = woundJamBot(game, hits);
+    game.action({ tag: 'MOVE', gsn: 'B', cPos: { x: 0, y: 2 } }, 6000);
+    game.stepBots(6050);
+    assert.ok(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.y < 0);
+    assert.ok(packets.some(p => p.tag === 'FIRE'));
+  }
+});
+
+test('Staging Team Jam wounded hunters still contest the opposing countdown', () => {
+  const { game, collectTen } = teamJam(['B', 'A']);
+  collectTen('B');
+  const packets = woundJamBot(game, 7, 90400);
+  game.action({ tag: 'MOVE', gsn: 'B', cPos: { x: 0, y: -4 } }, 90400);
+  game.stepBots(90500);
+  assert.ok(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.y < 0);
+  assert.ok(packets.some(p => p.tag === 'FIRE'));
+});
+
+test('Staging Team Jam bots resume movement after a lethal burst on each map', () => {
+  for (let map = 0; map < 3; map++) {
+    const { game, events } = teamJam();
+    const packets = woundJamBot(game, 9, 6000, map);
+    game.stepBots(6050);
+    game.tick(10999);
+    assert.ok(!events.some(e => e.tag === 'RESPAWN'));
+    game.tick(11000);
+    game.stepBots(11000);
+    assert.ok(events.some(e => e.tag === 'RESPAWN' && e.gsn === 'A'));
+    assert.ok(packets.some(p => p.moves?.some(m => m.gsn === 'A' && m.cPos.z !== 1000)));
+  }
+});
+
+test('Staging Team Jam healthy bots patrol instead of stopping at the empty center', t => {
+  t.mock.method(Math, 'random', () => 0.25);
+  const { game } = teamJam();
+  const packets = [];
+  game.action({ tag: 'MOVE', gsn: 'A', cPos: { x: 0, y: 0 } }, 6000);
+  game.enableJamBots(new Set(['A']), 0, packet => packets.push(packet));
+  game.stepBots(6050);
+  assert.ok(packets.find(p => p.tag === 'MOVE_BATCH').moves[0].cPos.y > 0);
+});
+
 test('Staging Team Jam carrier retreats toward home while firing at a pursuer', () => {
   const { game, collectTen } = teamJam();
   collectTen();
@@ -2803,7 +2877,6 @@ test('Staging Team Jam bots navigate all maps, take gems and resolve shots witho
     assert.deepEqual(fired, bots);
     assert.ok(events.some(e => e.tag === 'GETJAM' && bots.has(e.gsn)));
     assert.ok(events.some(e => e.tag === 'LIFE' && bots.has(e.sGsn)));
-    assert.ok(events.some(e => e.tag === 'RESPAWN'));
   }
 });
 

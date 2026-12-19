@@ -84,6 +84,44 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
   const shots = new Set();
   let previous = start;
   const brains = new Map();
+  const cover = [];
+  for (const [left, bottom, right, top, hole] of walls[map]) {
+    if (hole) continue;
+    const x = (left + right) / 2;
+    const y = top < 0 ? bottom - 0.8 : top + 0.8;
+    const spot = { x, y };
+    if (Math.abs(y) >= 4 && Math.abs(y) <= 19 && clear(map, spot, spot)
+        && !clear(map, center, spot, true)) cover.push(spot);
+  }
+
+  function shelter(player, brain) {
+    const safe = spot => !players.some(other => other.side !== player.side && other.hp && other.position
+      && (distance(spot, other.position) < 4 || (distance(spot, other.position) < 8
+        && clear(map, spot, other.position, true))));
+    if (brain.shelter && safe(brain.shelter)) return brain.shelter;
+    const home = spawn(map, player.slot);
+    let best = home, cost = safe(home) ? distance(home, player.position) : Infinity;
+    for (const spot of cover) {
+      if (spot.y * home.y <= 0) continue;
+      const d = distance(spot, player.position);
+      if (d < cost && safe(spot)) {
+        best = spot;
+        cost = d;
+      }
+    }
+    brain.shelter = best;
+    return best;
+  }
+
+  function patrol(current, brain) {
+    if (!brain.patrol || distance(current, brain.patrol) < 0.5) {
+      const bearing = Math.random() * Math.PI * 2;
+      const radius = 1.5 + Math.random() * 1.5;
+      brain.patrol = { x: radius * Math.cos(bearing), y: radius * Math.sin(bearing) };
+    }
+    return brain.patrol;
+  }
+
   function makeBrain(player, now) {
     const hero = tables.get('CharacterTable').find(h => h.CharacterID === profiles[player.slot].char_id);
     const weapons = ['Primary', 'Super'].map(kind => ({
@@ -106,6 +144,8 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
     let enemy, wID;
     for (const other of players) {
       if (!other.hp || !other.position || other.side === player.side || now < (other.shieldUntil || start + 5000)) continue;
+      if (brain.resting && (distance(player.position, other.position) > 3
+          || !clear(map, player.position, other.position, true))) continue;
       const weapon = canFire(player, brain, other, 1, now) ? 1 : 0;
       if (!weapon && !canFire(player, brain, other, 0, now)) continue;
       if (!enemy || other === preferred || distance(player.position, other.position) < distance(player.position, enemy.position)) {
@@ -192,28 +232,44 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
     }
     // Apply Unity's allied carrier rule symmetrically: there is no local team on the server.
     const retreat = player.gems >= 8;
-    const hunt = player.gems < 3 && enemyScore >= 10 && carrier && nearest >= 4;
+    const urgent = player.gems < 3 && enemyScore >= 10 && carrier;
+    const hunt = urgent && nearest >= 4;
     brain.target = hunt ? carrier : enemy;
+    brain.resting = brain.recovering && !urgent;
+    if (!brain.resting) brain.shelter = null;
     if (retreat) return spawn(map, player.slot);
+    if (brain.resting) return shelter(player, brain);
 
-    if (!hunt) {
+    const spec = brain.weapons[0];
+    const range = spec.ShotRange || spec.radius;
+    if (!urgent && player.hp <= player.maxHp * 0.6 && nearest < 7) {
+      if (!clear(map, current, enemy.position, true) || nearest >= range * 0.8) return current;
+      if (nearest > 0) {
+        const back = { x: current.x + (current.x - enemy.position.x) / nearest,
+          y: current.y + (current.y - enemy.position.y) / nearest };
+        if (Math.abs(back.x) <= 9 && Math.abs(back.y) <= 19 && clear(map, current, back)) return back;
+      }
+      return spawn(map, player.slot);
+    }
+
+    if (!urgent) {
       let pickup, best = Infinity;
       for (const gem of gems.values()) {
         const d = distance(current, gem);
         if (d >= best) continue;
         // Let the closest available teammate collect while the others engage.
         if (players.some(ally => ally !== player && bots.has(ally.gsn) && ally.side === player.side
-            && ally.hp && ally.position && ally.gems < 8 && distance(ally.position, gem) < d)) continue;
+            && ally.hp && ally.position && ally.gems < 8 && !brains.get(ally)?.resting
+            && distance(ally.position, gem) < d)) continue;
         best = d;
         pickup = gem;
       }
       if (pickup) return pickup;
-      if (nearest >= 7) return center;
+      if (nearest >= 7) return patrol(current, brain);
     }
     const goal = brain.target.position;
-    const spec = brain.weapons[0];
     const d = distance(current, goal);
-    if (!d || d > (spec.ShotRange || spec.radius) * 0.5 || !clear(map, current, goal, true)) return goal;
+    if (!d || d > range * 0.5 || !clear(map, current, goal, true)) return goal;
     const side = (Math.floor(now / 1200) + Math.floor(player.slot / 2)) % 2 ? 1 : -1;
     for (const offset of [side, -side]) {
       const step = { x: current.x + offset * (goal.y - current.y) / d,
@@ -238,7 +294,9 @@ function createJamBots({ players, profiles, tables, gems, bots, map, start, acti
       if (!brains.has(player)) brains.set(player, makeBrain(player, now));
       const brain = brains.get(player);
       const current = player.position ??= spawn(map, player.slot);
-      if (now >= brain.planAt) {
+      const recovering = player.hp < player.maxHp * (brain.recovering ? 0.75 : 0.3);
+      if (now >= brain.planAt || brain.recovering !== recovering) {
+        brain.recovering = recovering;
         brain.planAt = now + 400;
         brain.path = route(map, current, goalFor(player, brain, now));
       }
