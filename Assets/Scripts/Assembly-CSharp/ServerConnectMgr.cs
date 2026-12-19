@@ -291,6 +291,7 @@ public class ServerConnectMgr : MonoBehaviour
 	public Dictionary<string, RoomUserInfo> Dic_RoomUserInfo = new Dictionary<string, RoomUserInfo>();
 
 	public string NowRoomID = string.Empty;
+	public bool JamServerBots;
 
 	public DateTime NowRoomTime = DateTime.MinValue;
 

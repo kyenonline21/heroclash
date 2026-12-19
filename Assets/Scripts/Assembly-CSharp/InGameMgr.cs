@@ -2418,7 +2418,9 @@ public abstract partial class RoomGameMgr
 		var actors = data.GetField("actors");
 		bool masterOnly = (NowGameMode == GameMode.BR || devServer.NowRoomID.StartsWith("friendly-", StringComparison.Ordinal))
 			&& data.GetField("tag")?.str == "MASTER_CHANGED";
-		if (!devServer.AllowBotFill || !devServer.List_RoomUserGsn.Contains(master) || actors == null || !actors.IsArray
+		bool validMaster = NowGameMode == GameMode.TJB && devServer.JamServerBots
+			? master == "server" : devServer.List_RoomUserGsn.Contains(master);
+		if (!devServer.AllowBotFill || !validMaster || actors == null || !actors.IsArray
 			|| actors.Count != devBotCount + (masterOnly ? 0 : 1) || actors.Count >= devServer.List_RoomUserGsn.Count) return false;
 		NowBotMaster = master;
 		if (!TransferDevActors(actors, Ctr_Chr.ChrType.Character)) return false;

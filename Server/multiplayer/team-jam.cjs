@@ -259,6 +259,10 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     } else {
       life(target, delta, now, player.owner ?? player);
       if (!target.owner && !target.turret && target.hp && delta < 0 && attack.speedTime > 0) {
+        if (botStep) {
+          target.speedRate = attack.speedRate;
+          target.speedUntil = now + attack.speedTime * 1000;
+        }
         emit({ tag: 'SPEED', gsn: target.gsn, rate: attack.speedRate, time: attack.speedTime });
       }
     }
@@ -389,7 +393,14 @@ function createCombat(profiles, tables, start, end, emit, { defense, royale, spa
     return { ...(defense ? defense.towers.score() : score()), mvp, rows };
   }
 
+  let botStep;
+  function enableJamBots(bots, map, send) {
+    const { createJamBots } = require('./jam-bots.cjs');
+    botStep = createJamBots({ players, profiles, tables, gems, bots, map, start, action, contact, send });
+  }
+
   return { action, contact, tick, outcome, movementNeedsTick, inBounds, botCounters, summonOwner, standings, retire, towerHp: defense?.maxHp,
+    enableJamBots, stepBots: now => botStep(now),
     poisonMs: royale?.poisonMs, isAlive: royale?.isAlive };
 }
 

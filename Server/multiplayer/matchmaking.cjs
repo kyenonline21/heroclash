@@ -172,9 +172,11 @@ function createMatchmaking(io, api, config, tables, battleChanged, playerSocket)
       const opponents = profiles.splice(entries.length);
       opponents.forEach((bot, i) => profiles.splice(2 * i + 1, 0, bot));
     }
+    const serverBots = config.environment === 'staging' && channelno === 1 && !format && config.allow_bot_fill
+      && entries.length >= 2 && entries.every(entry => entry.jamServerBots && entry.moveBatch);
     const room = {
       roomid, channelno, members, map_idx: randomInt(3), ready: new Set(), started: false,
-      profiles, bots, master: profiles[0].gsn, format,
+      profiles, bots, master: serverBots ? 'server' : profiles[0].gsn, format, serverBots,
       moveBatch: entries.every(entry => entry.moveBatch),
       timer: setTimeout(() => release(room, 'room_timeout'), 30000),
     };
@@ -190,6 +192,7 @@ function createMatchmaking(io, api, config, tables, battleChanged, playerSocket)
     }
     io.to(roomid).emit('MATCH_INFO', {
       roomid, channelno, map_idx: room.map_idx, userlist: room.profiles,
+      ...(serverBots && { jam_server_bots: true }),
       ...(format && { format }),
     });
     logRoom(room, 'matched');
@@ -302,7 +305,8 @@ function createMatchmaking(io, api, config, tables, battleChanged, playerSocket)
         queue.timer = setTimeout(formRoom, timeoutSeconds * 1000, queue);
       }
       dismissInvite();
-      waiting.set(socket, { socket, player, localBots: request.local_bots === true, moveBatch: request.move_batch === true });
+      waiting.set(socket, { socket, player, localBots: request.local_bots === true, moveBatch: request.move_batch === true,
+        jamServerBots: request.jam_server_bots === true });
       if (waiting.size === queue.capacity) formRoom(queue);
       else publishQueue(queue, 'joined');
     });
@@ -340,7 +344,14 @@ function createMatchmaking(io, api, config, tables, battleChanged, playerSocket)
       const createGame = royale ? createRoyaleCombat : defense ? createDefenseCombat : createTeamJam;
       room.game = createGame(room.profiles, tables, room.startMs, room.startMs + playSeconds * 1000,
         (event) => io.to(room.roomid).emit('HISYNC', { roomid: room.roomid, ...event }), room.map_idx);
-      room.tick = setInterval(() => advance(room, Date.now()), simulationMs);
+      if (room.serverBots) {
+        room.game.enableJamBots(room.bots, room.map_idx, event =>
+          io.to(room.roomid).emit('HIPASS', { roomid: room.roomid, sender: room.master, ...event }));
+      }
+      room.tick = setInterval(() => {
+        const now = Date.now();
+        if (advance(room, now) && room.serverBots && now >= room.startMs) room.game.stepBots(now);
+      }, simulationMs);
       io.to(room.roomid).emit('START', {
         roomid: room.roomid, map_idx: room.map_idx, userlist: room.profiles.map((player) => player.gsn),
         master: room.master, channelno: room.channelno,
@@ -349,7 +360,7 @@ function createMatchmaking(io, api, config, tables, battleChanged, playerSocket)
         ...(royale && { poison_ms: room.game.poisonMs }),
         start_ms: String(room.startMs), play_seconds: playSeconds,
       });
-      logRoom(room, 'START');
+      logRoom(room, 'START', room.serverBots ? 'jam_server_bots' : undefined);
     });
     socket.on('HIPASS', (packet) => {
       const room = rooms.get(socket.data.roomid);

@@ -571,6 +571,58 @@ async function matchClient(app, nickname, channelno, identity = guest()) {
   return { socket, login, request: { gsn: login.data.gsn, channelno, char_selection: 201001 } };
 }
 
+test('Staging Team Jam negotiates server bots, rejects client control and retains authority on disconnect',
+  { timeout: 12000 }, async t => {
+    const app = await start(':memory:', { ...developmentOptions({ MULTIPLAYER_ENABLED: 'true', MAX_REAL_PLAYERS: '3' }),
+      stagingHttps: true });
+    t.after(() => app.close());
+    const clients = [];
+    for (const name of ['Aster', 'Berry', 'Clover']) {
+      const client = await matchClient(app, name, 1);
+      Object.assign(client.request, { move_batch: true, jam_server_bots: true });
+      clients.push(client);
+    }
+    const [a, b, c] = clients.map(client => client.socket);
+    async function match() {
+      const info = nextEvent(a, 'MATCH_INFO');
+      for (const { socket, request } of clients) {
+        socket.emit('MATCH_REQUEST', request);
+        if (socket !== c) await nextEvent(socket, 'MATCH_WAITING');
+      }
+      return info;
+    }
+    clients[2].request.jam_server_bots = false;
+    const legacy = await match();
+    assert.equal(legacy.jam_server_bots, undefined);
+    const cancelled = Promise.all(clients.map(({ socket }) => nextEvent(socket, 'MATCH_CANCEL')));
+    a.emit('MATCH_CANCEL', {});
+    await cancelled;
+    clients[2].request.jam_server_bots = true;
+    const { roomid, map_idx, jam_server_bots } = await match();
+    assert.equal(jam_server_bots, true);
+    const started = nextEvent(a, 'START');
+    for (const { socket, request } of clients) {
+      socket.emit('JOIN_ROOM', { roomid, map_idx, channelno: 1, gsn: request.gsn });
+    }
+    assert.equal((await started).master, 'server');
+    const [first, second] = await Promise.all([nextEvent(a, 'HIPASS'), nextEvent(b, 'HIPASS')]);
+    assert.deepEqual(first, second);
+    assert.equal(first.sender, 'server');
+    assert.equal(first.tag, 'MOVE_BATCH');
+    assert.deepEqual(first.moves.map(m => m.gsn), ['bot-3', 'bot-4', 'bot-5']);
+    for (const packet of [{ tag: 'MOVE', ...first.moves[0] }, first]) {
+      a.emit('HIPASS', { roomid, ...packet });
+      assert.equal((await nextEvent(a, 'HIPASS_ERROR')).code, '4000');
+    }
+    const takeover = new Promise(resolve => b.on('HISYNC', e => {
+      if (e.tag === 'BOT_TAKEOVER') resolve(e);
+    }));
+    a.disconnect();
+    assert.equal((await takeover).master, 'server');
+    const batch = await nextEvent(b, 'HIPASS');
+    assert.ok(batch.moves.some(move => move.gsn === clients[0].request.gsn));
+  });
+
 async function privateCommand(client, action, data, event = 'MATCH_PRIVATE_STATE') {
   const response = nextEvent(client.socket, event);
   client.socket.emit('MATCH_PRIVATE', { ...client.request, action, ...data, move_batch: true });
@@ -2686,6 +2738,33 @@ function teamJam(ids = ['A', 'B']) {
   }
   return { game, events, collectTen };
 }
+
+test('Staging Team Jam bots navigate all maps, take gems and resolve shots without client contacts', t => {
+  t.mock.method(Math, 'random', () => 0.5);
+  const ids = ['A', 'B', 'bot-2', 'bot-3', 'bot-4', 'bot-5'];
+  for (let map = 0; map < 3; map++) {
+    const { game, events } = teamJam(ids);
+    const bots = new Set(ids.slice(2));
+    const moved = new Set();
+    const fired = new Set();
+    game.enableJamBots(bots, map, packet => {
+      if (packet.tag === 'FIRE') fired.add(packet.gsn);
+      for (const { gsn, cPos } of packet.moves ?? []) {
+        assert.ok(bots.has(gsn) && game.inBounds(cPos));
+        if (Math.abs(cPos.y) < 4) moved.add(gsn);
+      }
+    });
+    for (let now = 50; now <= 30000; now += 50) {
+      game.tick(now);
+      game.stepBots(now);
+    }
+    assert.deepEqual(moved, bots);
+    assert.deepEqual(fired, bots);
+    assert.ok(events.some(e => e.tag === 'GETJAM' && bots.has(e.gsn)));
+    assert.ok(events.some(e => e.tag === 'LIFE' && bots.has(e.sGsn)));
+    assert.ok(events.some(e => e.tag === 'RESPAWN'));
+  }
+});
 
 const { createBattleRoyaleRules } = require('./multiplayer/battle-royale.cjs');
 

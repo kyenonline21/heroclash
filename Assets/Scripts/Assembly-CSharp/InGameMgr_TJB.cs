@@ -358,7 +358,7 @@ public class InGameMgr_TJB : TeamGameMgr
 				ExitDevRoom("Socket or spawn points unavailable.");
 				yield break;
 			}
-			NowBotMaster = devServer.List_RoomUserGsn[0];
+			NowBotMaster = devServer.JamServerBots ? "server" : devServer.List_RoomUserGsn[0];
 		}
 		else
 		{
